@@ -1,0 +1,896 @@
+"""Desktop UI for the Image Transcoding Tool."""
+
+import tkinter as tk
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from typing import Any, TypedDict, TypeVar
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageOps, ImageTk
+
+from img2printer_core import (
+    ConversionConfig,
+    ConversionResult,
+    binarized_result_for_export,
+    binary_pixels_for_print,
+    convert_image,
+    preview_image,
+    write_c_files,
+    write_print_data_files,
+)
+
+MODE_LABELS = {
+    "original": "彩图模式（存在灰度）",
+    "binary": "黑白线稿模式（无灰度）",
+}
+DITHER_LABELS = {
+    "无抖动": "none",
+    "Floyd-Steinberg": "floyd",
+    "Bayer 8x8": "bayer",
+    "Atkinson": "atkinson",
+}
+PREVIEW_MAX_SIZE = (500, 380)
+T = TypeVar("T")
+
+
+class BinaryOptions(TypedDict):
+    threshold: int
+    dither: str
+    auto_threshold: bool
+    enhance_details: bool
+    black_boost: int
+
+
+def call_without_args(callback: Callable[[], T]) -> T:
+    return callback()
+
+
+def load_original_preview(image_path: Path,
+                          actual_pixels: bool = False) -> tuple[Image.Image, tuple[int, int]]:
+    """Decode a bounded preview or full resolution for actual-pixel inspection."""
+    with Image.open(image_path) as source:
+        original_size = source.size
+        orientation = source.getexif().get(274)
+        if orientation in (5, 6, 7, 8):
+            original_size = (original_size[1], original_size[0])
+        if not actual_pixels:
+            source.draft("RGB", PREVIEW_MAX_SIZE)
+        preview = ImageOps.exif_transpose(source)
+        if not actual_pixels:
+            preview.thumbnail(PREVIEW_MAX_SIZE, Image.Resampling.LANCZOS)
+        if preview.mode in ("RGBA", "LA") or "transparency" in preview.info:
+            rgba = preview.convert("RGBA")
+            image = Image.new("RGB", rgba.size, "white")
+            image.paste(rgba, mask=rgba.getchannel("A"))
+        else:
+            image = preview.convert("RGB")
+        return image.copy(), original_size
+
+
+class Img2PrinterApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("图片转码工具")
+        self.root.geometry("940x720")
+        self.root.minsize(840, 640)
+
+        self.image_path = tk.StringVar()
+        self.output_dir = tk.StringVar(value=str(Path.cwd()))
+        self.font_name = tk.StringVar(value="my_font")
+        self.mode = tk.StringVar(value="binary")
+        self._last_mode = self.mode.get()
+        self.dither_label = tk.StringVar(value="Floyd-Steinberg")
+        self.threshold = tk.IntVar(value=128)
+        self.auto_threshold = tk.BooleanVar(value=True)
+        self.enhance_details = tk.BooleanVar(value=True)
+        self.black_boost = tk.StringVar(value="12")
+        self.char_width = tk.StringVar(value="8")
+        self.char_height = tk.StringVar(value="1")
+        self.enable_resize = tk.BooleanVar(value=True)
+        self.resize_width = tk.StringVar(value="384")
+        self.resize_height = tk.StringVar(value="200")
+        self.preserve_aspect = tk.BooleanVar(value=False)
+        self.show_grid = tk.BooleanVar(value=False)
+        self.clean_line_noise = tk.BooleanVar(value=False)
+        self.actual_pixels = tk.BooleanVar(value=False)
+        self.status = tk.StringVar(value="请选择一张图片")
+
+        self.result: ConversionResult | None = None
+        self.preview_photo: ImageTk.PhotoImage | None = None
+        self.original_preview: Image.Image | None = None
+        self.original_preview_path: Path | None = None
+        self.original_size: tuple[int, int] | None = None
+        self.original_preview_actual = False
+        self._preview_image: Image.Image | None = None
+        self._preview_result: ConversionResult | None = None
+        self._preview_nearest = False
+        self._preview_is_original = False
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="image-converter")
+        self._active_future: Future[Any] | None = None
+        self._busy = False
+        self._closed = False
+        self._action_buttons: list[ttk.Button] = []
+        self._configure_style()
+        self._build_ui()
+        self._bind_events()
+        self._update_controls()
+
+    def _configure_style(self) -> None:
+        style = ttk.Style(self.root)
+        if "vista" in style.theme_names():
+            style.theme_use("vista")
+        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 14, "bold"))
+        style.configure("Section.TLabelframe.Label", font=("Microsoft YaHei UI", 9, "bold"))
+        # Use explicit scrollbar elements so the Windows theme cannot hide
+        # the thumb or ignore its contrast colors.
+        self._scrollbar_arrow_images: list[tk.PhotoImage] = []
+        for direction, first_arrow, last_arrow in (
+            ("Horizontal", "leftarrow", "rightarrow"),
+            ("Vertical", "uparrow", "downarrow"),
+        ):
+            base = f"{direction}.Scrollbar"
+            element = f"Preview.{base}"
+            for part in ("trough", "thumb", first_arrow, last_arrow):
+                name = f"{element}.{part}"
+                if name not in style.element_names():
+                    if part in ("trough", "thumb"):
+                        style.element_create(name, "from", "clam", f"{base}.{part}")
+                    else:
+                        arrow = tk.PhotoImage(width=14, height=14)
+                        arrow.put("white", to=(0, 0, 14, 14))
+                        for depth in range(4):
+                            for offset in range(-depth, depth + 1):
+                                axis = 4 + depth if part in ("leftarrow", "uparrow") else 9 - depth
+                                x, y = ((axis, 7 + offset) if direction == "Horizontal"
+                                        else (7 + offset, axis))
+                                arrow.put("black", to=(x, y))
+                        self._scrollbar_arrow_images.append(arrow)
+                        style.element_create(name, "image", str(arrow))
+            horizontal = direction == "Horizontal"
+            style_name = f"Preview.{direction}.TScrollbar"
+            style.layout(style_name, [(f"{element}.trough", {
+                "sticky": "nswe", "children": [
+                    (f"{element}.{first_arrow}", {
+                        "side": "left" if horizontal else "top", "sticky": "nswe",
+                    }),
+                    (f"{element}.{last_arrow}", {
+                        "side": "right" if horizontal else "bottom", "sticky": "nswe",
+                    }),
+                    (f"{element}.thumb", {"sticky": "nswe"}),
+                ],
+            })])
+            style.configure(style_name, background="#000000", troughcolor="#ffffff",
+                            bordercolor="#ffffff", lightcolor="#000000", darkcolor="#000000",
+                            arrowcolor="#ffffff", arrowsize=14, width=14)
+            style.map(style_name, background=[("pressed", "#000000"), ("active", "#000000")])
+
+    def _build_ui(self) -> None:
+        self.root.columnconfigure(0, weight=1)
+        self.root.rowconfigure(1, weight=1)
+
+        header = ttk.Frame(self.root, padding=(12, 8, 12, 6))
+        header.grid(row=0, column=0, sticky="ew")
+        header.columnconfigure(1, weight=1)
+        ttk.Label(header, text="图片转码工具", style="Title.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 16))
+        ttk.Entry(header, textvariable=self.image_path).grid(row=0, column=1, sticky="ew", padx=(0, 8))
+        self.select_image_button = ttk.Button(header, text="选择图片", command=self.browse_image)
+        self.select_image_button.grid(row=0, column=2)
+
+        content = ttk.Panedwindow(self.root, orient="horizontal")
+        content.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 8))
+
+        controls = ttk.Frame(content, padding=(0, 0, 8, 0), width=350)
+        preview_area = ttk.Frame(content)
+        content.add(controls, weight=0)
+        content.add(preview_area, weight=1)
+        controls.columnconfigure(0, weight=1)
+        controls.rowconfigure(0, weight=1)
+        preview_area.columnconfigure(0, weight=1)
+        preview_area.rowconfigure(0, weight=1)
+
+        self.settings_notebook = ttk.Notebook(controls)
+        self.settings_notebook.grid(row=0, column=0, sticky="nsew")
+        convert_tab = ttk.Frame(self.settings_notebook, padding=(8, 6))
+        output_tab = ttk.Frame(self.settings_notebook, padding=(8, 6))
+        convert_tab.columnconfigure(0, weight=1)
+        output_tab.columnconfigure(0, weight=1)
+        self.settings_notebook.add(convert_tab, text="转换")
+        self.settings_notebook.add(output_tab, text="输出")
+
+        self._build_mode_section(convert_tab, row=0)
+        self._build_resize_section(convert_tab, row=1)
+        self._build_cell_section(output_tab, row=0)
+        self._build_output_section(output_tab, row=1)
+        self._build_preview(preview_area)
+
+        footer = ttk.Frame(self.root, padding=(12, 0, 12, 8))
+        footer.grid(row=2, column=0, sticky="ew")
+        footer.columnconfigure(0, weight=1)
+        ttk.Label(footer, textvariable=self.status).grid(row=0, column=0, sticky="w")
+        self.original_button = ttk.Button(footer, text="原图", command=self.preview_original)
+        self.original_button.grid(row=0, column=1, padx=3)
+        self.gray_preview_button = ttk.Button(
+            footer,
+            text="灰度预览",
+            command=self.preview_conversion,
+        )
+        self.gray_preview_button.grid(row=0, column=2, padx=3)
+        self.binary_preview_button = ttk.Button(
+            footer,
+            text="二值预览",
+            command=self.preview_print_binary,
+        )
+        self.binary_preview_button.grid(row=0, column=3, padx=3)
+        self.print_data_button = ttk.Button(footer, text="保存 TXT/BIN", command=self.save_print_data)
+        self.print_data_button.grid(row=0, column=4, padx=3)
+        self.generate_button = ttk.Button(
+            footer,
+            text="生成 C/H",
+            command=self.generate_files,
+        )
+        self.generate_button.grid(row=0, column=5, padx=(6, 0))
+        for button in (self.original_button, self.gray_preview_button,
+                       self.binary_preview_button, self.print_data_button, self.generate_button):
+            button.configure(width=12)
+        self._action_buttons = [
+            self.select_image_button,
+            self.original_button,
+            self.gray_preview_button,
+            self.binary_preview_button,
+            self.print_data_button,
+            self.generate_button,
+        ]
+
+    def _build_mode_section(self, parent: ttk.Frame, row: int = 0) -> None:
+        frame = ttk.LabelFrame(parent, text="输出模式", padding=8, style="Section.TLabelframe")
+        frame.grid(row=row, column=0, sticky="ew", pady=(0, 6))
+        for mode_row, (value, label) in enumerate(MODE_LABELS.items()):
+            ttk.Radiobutton(frame, text=label, variable=self.mode, value=value).grid(
+                row=mode_row, column=0, columnspan=2, sticky="w", pady=2)
+        settings_row = len(MODE_LABELS)
+        ttk.Label(frame, text="抖动算法").grid(row=settings_row, column=0, sticky="w", pady=(8, 2))
+        self.dither_box = ttk.Combobox(frame, textvariable=self.dither_label,
+                                      values=list(DITHER_LABELS), state="readonly", width=20)
+        self.dither_box.grid(row=settings_row, column=1, sticky="ew", pady=(8, 2))
+        ttk.Label(frame, text="二值阈值").grid(row=settings_row + 1, column=0, sticky="w", pady=(8, 0))
+        self.threshold_scale = ttk.Scale(frame, from_=0, to=255, variable=self.threshold,
+                                         orient="horizontal", command=self._threshold_changed)
+        self.threshold_scale.grid(row=settings_row + 1, column=1, sticky="ew", pady=(8, 0))
+        self.threshold_value = ttk.Label(frame, text="128", width=4, anchor="e")
+        self.threshold_value.grid(row=settings_row + 1, column=2, padx=(6, 0), pady=(8, 0))
+        self.auto_threshold_check = ttk.Checkbutton(
+            frame,
+            text="自动阈值（线稿含浅线保护）",
+            variable=self.auto_threshold,
+            command=self._update_controls,
+        )
+        self.auto_threshold_check.grid(
+            row=settings_row + 2,
+            column=0,
+            columnspan=3,
+            sticky="w",
+            pady=(8, 0),
+        )
+        self.enhance_details_check = ttk.Checkbutton(
+            frame,
+            text="细线与局部对比度增强",
+            variable=self.enhance_details,
+        )
+        self.enhance_details_check.grid(
+            row=settings_row + 3,
+            column=0,
+            columnspan=3,
+            sticky="w",
+            pady=(6, 0),
+        )
+        ttk.Label(frame, text="黑度补偿").grid(
+            row=settings_row + 4,
+            column=0,
+            sticky="w",
+            pady=(6, 0),
+        )
+        self.black_boost_entry = ttk.Spinbox(
+            frame,
+            from_=-64,
+            to=64,
+            textvariable=self.black_boost,
+            width=8,
+        )
+        self.black_boost_entry.grid(
+            row=settings_row + 4,
+            column=1,
+            sticky="w",
+            pady=(6, 0),
+        )
+        self.clean_noise_check = ttk.Checkbutton(
+            frame, text="清理浅灰孤点（可能丢失小点）",
+            variable=self.clean_line_noise,
+        )
+        self.clean_noise_check.grid(row=settings_row + 5, column=0, columnspan=3,
+                                    sticky="w", pady=(6, 0))
+        frame.columnconfigure(1, weight=1)
+
+    def _build_cell_section(self, parent: ttk.Frame, row: int = 0) -> None:
+        frame = ttk.LabelFrame(parent, text="字符网格", padding=8, style="Section.TLabelframe")
+        frame.grid(row=row, column=0, sticky="ew", pady=(0, 6))
+        ttk.Label(frame, text="字符宽度").grid(row=0, column=0, sticky="w")
+        self.char_width_entry = ttk.Spinbox(frame, from_=1, to=2048, textvariable=self.char_width, width=8)
+        self.char_width_entry.grid(row=0, column=1, sticky="w")
+        ttk.Label(frame, text="字符高度").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.char_height_entry = ttk.Spinbox(frame, from_=1, to=2048, textvariable=self.char_height, width=8)
+        self.char_height_entry.grid(row=1, column=1, sticky="w", pady=(6, 0))
+        self.grid_check = ttk.Checkbutton(frame, text="预览时显示网格", variable=self.show_grid,
+                                          command=self._refresh_preview)
+        self.grid_check.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+    def _build_resize_section(self, parent: ttk.Frame, row: int = 0) -> None:
+        frame = ttk.LabelFrame(parent, text="图像尺寸", padding=8, style="Section.TLabelframe")
+        frame.grid(row=row, column=0, sticky="ew", pady=(0, 6))
+        self.resize_check = ttk.Checkbutton(frame, text="调整尺寸", variable=self.enable_resize,
+                                            command=self._update_controls)
+        self.resize_check.grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(frame, text="最大宽度").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.width_entry = ttk.Spinbox(frame, from_=1, to=16384, textvariable=self.resize_width, width=10)
+        self.width_entry.grid(row=1, column=1, sticky="w", pady=(6, 0))
+        ttk.Label(frame, text="最大高度").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        self.height_entry = ttk.Spinbox(frame, from_=1, to=16384, textvariable=self.resize_height, width=10)
+        self.height_entry.grid(row=2, column=1, sticky="w", pady=(6, 0))
+        self.aspect_check = ttk.Checkbutton(frame, text="保持原始比例", variable=self.preserve_aspect)
+        self.aspect_check.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+    def _build_output_section(self, parent: ttk.Frame, row: int = 0) -> None:
+        frame = ttk.LabelFrame(parent, text="文件参数", padding=8, style="Section.TLabelframe")
+        frame.grid(row=row, column=0, sticky="ew", pady=(0, 6))
+        frame.columnconfigure(1, weight=1)
+        ttk.Label(frame, text="文件名称").grid(row=0, column=0, sticky="w")
+        ttk.Entry(frame, textvariable=self.font_name).grid(row=0, column=1, sticky="ew", padx=(8, 0))
+        ttk.Label(frame, text="输出目录").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        path_row = ttk.Frame(frame)
+        path_row.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+        path_row.columnconfigure(0, weight=1)
+        ttk.Entry(path_row, textvariable=self.output_dir).grid(row=0, column=0, sticky="ew")
+        ttk.Button(path_row, text="...", width=3, command=self.browse_output_dir).grid(row=0, column=1, padx=(4, 0))
+
+    def _build_preview(self, parent: ttk.Frame) -> None:
+        frame = ttk.LabelFrame(parent, text="预览", padding=8, style="Section.TLabelframe")
+        frame.grid(row=0, column=0, sticky="nsew")
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(1, weight=1)
+        toolbar = ttk.Frame(frame)
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        self.pixel_check = ttk.Checkbutton(
+            toolbar, text="100% 实际像素", variable=self.actual_pixels,
+            command=self._change_preview_scale,
+        )
+        self.pixel_check.pack(side="left")
+        self.preview_scale_info = ttk.Label(toolbar, text="适应窗口")
+        self.preview_scale_info.pack(side="right")
+        viewport = ttk.Frame(frame)
+        viewport.grid(row=1, column=0, sticky="nsew")
+        viewport.rowconfigure(0, weight=1)
+        viewport.columnconfigure(0, weight=1)
+        self.preview_canvas = tk.Canvas(viewport, background="white", highlightthickness=0,
+                                        width=500, height=380)
+        self.preview_canvas.grid(row=0, column=0, sticky="nsew")
+        self.preview_horizontal = ttk.Scrollbar(
+            viewport, orient="horizontal", command=self.preview_canvas.xview,
+            style="Preview.Horizontal.TScrollbar",
+        )
+        self.preview_vertical = ttk.Scrollbar(
+            viewport, orient="vertical", command=self.preview_canvas.yview,
+            style="Preview.Vertical.TScrollbar",
+        )
+        self.preview_canvas.configure(xscrollcommand=self.preview_horizontal.set,
+                                      yscrollcommand=self.preview_vertical.set)
+        self.preview_viewport = viewport
+        self._scrollbars_visible = (False, False)
+        self._bind_scrollbar_drag(self.preview_horizontal, horizontal=True)
+        self._bind_scrollbar_drag(self.preview_vertical, horizontal=False)
+        self.preview_canvas.bind("<Configure>", self._on_preview_resize)
+        self.summary = ttk.Label(frame, text="", anchor="w", justify="left")
+        self.summary.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+
+    def _bind_scrollbar_drag(self, bar: ttk.Scrollbar, horizontal: bool) -> None:
+        drag: tuple[int, int, float] | None = None
+
+        def press(event: tk.Event) -> str | None:
+            nonlocal drag
+            if "thumb" not in bar.identify(event.x, event.y):
+                return None
+            view = self.preview_canvas.xview() if horizontal else self.preview_canvas.yview()
+            drag = (event.x_root, event.y_root, view[0])
+            return "break"
+
+        def move(event: tk.Event) -> str | None:
+            if drag is None:
+                return None
+            start_x, start_y, start_fraction = drag
+            fraction = start_fraction + bar.delta(event.x_root - start_x, event.y_root - start_y)
+            if horizontal:
+                self.preview_canvas.xview_moveto(fraction)
+                bar.set(*self.preview_canvas.xview())
+            else:
+                self.preview_canvas.yview_moveto(fraction)
+                bar.set(*self.preview_canvas.yview())
+            return "break"
+
+        def release(_event: tk.Event) -> str | None:
+            nonlocal drag
+            if drag is None:
+                return None
+            drag = None
+            return "break"
+
+        bar.bind("<ButtonPress-1>", press)
+        bar.bind("<B1-Motion>", move)
+        bar.bind("<ButtonRelease-1>", release)
+
+    def _bind_events(self) -> None:
+        self.root.bind("<Control-o>", lambda _event: self.browse_image())
+        self.root.bind("<Control-g>", lambda _event: self.generate_files())
+        self.root.bind("<Escape>", lambda _event: self._close())
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
+        self.mode.trace_add("write", self._mode_changed)
+        self.dither_label.trace_add("write", self._setting_changed)
+
+    def _mode_changed(self, _name: str, _index: str, _operation: str) -> object:
+        mode = self.mode.get()
+        if mode != self._last_mode:
+            self._last_mode = mode
+            if mode == "original":
+                # Apply defaults only when entering color mode. Ordinary
+                # control updates must not overwrite the user's adjustments.
+                self.enhance_details.set(True)
+                self.black_boost.set("12")
+                self.dither_label.set("Floyd-Steinberg")
+        self._update_controls()
+        return None
+
+    def _setting_changed(self, _name: str, _index: str, _operation: str) -> object:
+        self._update_controls()
+        return None
+
+    def _close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._active_future is not None:
+            self._active_future.cancel()
+        self._executor.shutdown(wait=False, cancel_futures=True)
+        self.root.destroy()
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        state = "disabled" if busy else "normal"
+        for button in self._action_buttons:
+            button.config(state=state)
+        self.pixel_check.config(state=state)
+
+    def _run_background(
+        self,
+        status_text: str,
+        worker: Callable[[], T],
+        on_success: Callable[[T], None],
+    ) -> None:
+        if self._active_future is not None and not self._active_future.done():
+            self.status.set("当前任务尚未完成")
+            return
+        self.status.set(status_text)
+        self._set_busy(True)
+        future = self._executor.submit(call_without_args, worker)
+        self._active_future = future
+
+        def poll() -> None:
+            if self._closed:
+                return
+            if not future.done():
+                self.root.after(25, poll)
+                return
+            self._active_future = None
+            self._set_busy(False)
+            try:
+                value = future.result()
+            except Exception as exc:  # noqa: BLE001 - surface worker failures in the GUI.
+                self._show_error(exc)
+                return
+            try:
+                on_success(value)
+            except Exception as exc:  # noqa: BLE001 - keep the Tk event loop alive.
+                self._show_error(exc)
+
+        self.root.after(25, poll)
+
+    @staticmethod
+    def _positive_int(value: str, label: str) -> int:
+        try:
+            number = int(value)
+        except ValueError as exc:
+            raise ValueError(f"{label}必须是整数") from exc
+        if number < 1:
+            raise ValueError(f"{label}必须大于 0")
+        return number
+
+    @staticmethod
+    def _integer(value: str, label: str) -> int:
+        try:
+            return int(value)
+        except ValueError as exc:
+            raise ValueError(f"{label}必须是整数") from exc
+
+    def _binary_options(self) -> BinaryOptions:
+        return {
+            "threshold": int(self.threshold.get()),
+            "dither": DITHER_LABELS[self.dither_label.get()],
+            "auto_threshold": self.auto_threshold.get(),
+            "enhance_details": self.enhance_details.get(),
+            "black_boost": self._integer(self.black_boost.get(), "黑度补偿"),
+        }
+
+    def _config(self) -> ConversionConfig:
+        direct = self.mode.get() == "original"
+        resize = self.enable_resize.get()
+        return ConversionConfig(
+            char_width=1 if direct else self._positive_int(self.char_width.get(), "字符宽度"),
+            char_height=1 if direct else self._positive_int(self.char_height.get(), "字符高度"),
+            mode=self.mode.get(),
+            threshold=int(self.threshold.get()),
+            dither=DITHER_LABELS[self.dither_label.get()],
+            resize_width=self._positive_int(self.resize_width.get(), "调整宽度") if resize else None,
+            resize_height=self._positive_int(self.resize_height.get(), "调整高度") if resize else None,
+            preserve_aspect=self.preserve_aspect.get(),
+            clean_line_noise=self.clean_line_noise.get() if not direct else False,
+            auto_threshold=self.auto_threshold.get(),
+            enhance_details=self.enhance_details.get(),
+            black_boost=self._integer(self.black_boost.get(), "黑度补偿"),
+        )
+
+    def _image_file(self) -> Path:
+        path = Path(self.image_path.get().strip())
+        if not path.is_file():
+            raise ValueError("请选择有效的图片文件")
+        return path
+
+    def browse_image(self) -> None:
+        if self._busy:
+            self.status.set("当前任务尚未完成")
+            return
+        filename = filedialog.askopenfilename(
+            title="选择图片",
+            filetypes=(("图片文件", "*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff"), ("所有文件", "*.*")),
+        )
+        if not filename:
+            return
+        self.image_path.set(filename)
+        self.result = None
+        self.original_preview = None
+        self.original_preview_path = None
+        self.original_size = None
+        self.preview_original()
+
+    def browse_output_dir(self) -> None:
+        directory = filedialog.askdirectory(title="选择输出目录", initialdir=self.output_dir.get())
+        if directory:
+            self.output_dir.set(directory)
+
+    def _threshold_changed(self, _value: str = "") -> None:
+        self.threshold_value.config(text=str(round(self.threshold.get())))
+        self.result = None
+
+    def _update_controls(self) -> None:
+        direct = self.mode.get() == "original"
+        if not direct:
+            if self.dither_label.get() != "无抖动":
+                self.dither_label.set("无抖动")
+            self.enhance_details.set(False)
+            self.black_boost.set("0")
+        resize_state = "normal" if self.enable_resize.get() else "disabled"
+        self.width_entry.config(state=resize_state)
+        self.height_entry.config(state=resize_state)
+        self.aspect_check.config(state=resize_state)
+        self.resize_check.config(state="normal")
+        cell_state = "disabled" if direct else "normal"
+        self.char_width_entry.config(state=cell_state)
+        self.char_height_entry.config(state=cell_state)
+        self.grid_check.config(state=cell_state)
+        self.dither_box.config(state="readonly" if direct else "disabled")
+        self.print_data_button.config(state="disabled" if self._busy else "normal")
+        self.threshold_scale.config(
+            state="disabled" if self.auto_threshold.get() else "normal"
+        )
+        detail_state = "normal" if direct else "disabled"
+        self.enhance_details_check.config(state=detail_state)
+        self.black_boost_entry.config(state=detail_state)
+        self.clean_noise_check.config(state="disabled" if direct else "normal")
+        if direct:
+            self.status.set("彩图模式：保留灰度层次，所选抖动用于最终二值输出")
+        else:
+            self.status.set("黑白线稿模式：自动阈值可保留连续浅线，100% 预览可查看实际点阵")
+        self.result = None
+
+    def preview_original(self) -> None:
+        try:
+            image_path = self._image_file()
+        except ValueError as exc:
+            self._show_error(exc)
+            return
+
+        actual_pixels = self.actual_pixels.get()
+        if (
+            self.original_preview is not None
+            and self.original_preview_path == image_path
+            and self.original_size is not None
+            and self.original_preview_actual == actual_pixels
+        ):
+            self._display_image(self.original_preview, original=True)
+            self.summary.config(
+                text=f"原图：{self.original_size[0]} × {self.original_size[1]} 像素"
+            )
+            self.status.set("正在显示原始图片")
+            return
+
+        def success(value: tuple[Image.Image, tuple[int, int]]) -> None:
+            image, original_size = value
+            if Path(self.image_path.get().strip()) != image_path:
+                return
+            self.original_preview = image
+            self.original_preview_path = image_path
+            self.original_size = original_size
+            self.original_preview_actual = actual_pixels
+            self._display_image(image, original=True)
+            self.summary.config(
+                text=f"原图：{original_size[0]} × {original_size[1]} 像素"
+            )
+            self.status.set(
+                f"已载入 {image_path.name}，{original_size[0]} × {original_size[1]} 像素"
+            )
+
+        self._run_background(
+            "正在加载预览...",
+            lambda: load_original_preview(image_path, actual_pixels),
+            success,
+        )
+
+    def preview_conversion(self) -> None:
+        try:
+            image_path = self._image_file()
+            config = self._config()
+        except (KeyError, ValueError, tk.TclError) as exc:
+            self._show_error(exc)
+            return
+
+        def success(result: ConversionResult) -> None:
+            self.result = result
+            self._display_image(preview_image(result), result)
+            if result.mode == "original":
+                summary = f"彩图模式：{result.width} × {result.height} 像素   数据：{len(result.data):,} 字节"
+            else:
+                summary = (
+                    f"黑白线稿：{result.width} × {result.height} 像素   "
+                    f"网格：{result.cols} 列 × {result.rows} 行   "
+                    f"数据：{len(result.data):,} 字节"
+                )
+            self.summary.config(text=summary)
+            self.status.set("输出预览已更新")
+
+        self._run_background(
+            "正在生成灰度预览...",
+            lambda: convert_image(image_path, config),
+            success,
+        )
+
+    def _display_image(self, image: Image.Image, result: ConversionResult | None = None,
+                       force_nearest: bool = False, original: bool = False) -> None:
+        self._preview_image = image.convert("RGB")
+        self._preview_result = result
+        self._preview_nearest = force_nearest or (result is not None and result.mode != "original")
+        self._preview_is_original = original
+        self.preview_canvas.xview_moveto(0)
+        self.preview_canvas.yview_moveto(0)
+        self._refresh_preview()
+
+    def _change_preview_scale(self) -> None:
+        if self._preview_is_original:
+            self.preview_original()
+        else:
+            self._refresh_preview()
+
+    def _on_preview_resize(self, _event: tk.Event) -> None:
+        if self.actual_pixels.get():
+            self._update_preview_scrollbars()
+        else:
+            self._refresh_preview()
+
+    def _update_preview_scrollbars(self) -> None:
+        if self._preview_image is None or not self.actual_pixels.get():
+            self._set_scrollbar_visibility(False, False)
+            return
+        # Start with the whole viewport, so bars can disappear again after a
+        # resize. Each bar consumes space and may make the other necessary.
+        width = max(1, self.preview_viewport.winfo_width())
+        height = max(1, self.preview_viewport.winfo_height())
+        horizontal = vertical = False
+        for _ in range(3):
+            horizontal = self._preview_image.width > max(
+                1, width - (self.preview_vertical.winfo_reqwidth() if vertical else 0)
+            )
+            vertical = self._preview_image.height > max(
+                1, height - (self.preview_horizontal.winfo_reqheight() if horizontal else 0)
+            )
+        self._set_scrollbar_visibility(horizontal, vertical)
+
+    def _set_scrollbar_visibility(self, show_horizontal: bool, show_vertical: bool) -> None:
+        visible = (show_horizontal, show_vertical)
+        if visible == self._scrollbars_visible:
+            return
+        if show_horizontal:
+            self.preview_horizontal.grid(row=1, column=0, sticky="ew")
+        else:
+            self.preview_horizontal.grid_remove()
+        if show_vertical:
+            self.preview_vertical.grid(row=0, column=1, sticky="ns")
+        else:
+            self.preview_vertical.grid_remove()
+        self._scrollbars_visible = visible
+
+    def _refresh_preview(self) -> None:
+        self._update_preview_scrollbars()
+        if self._preview_image is None:
+            return
+        image = self._preview_image.copy()
+        result = self._preview_result
+        preview_resampling = (
+            Image.Resampling.BOX if self._preview_nearest else Image.Resampling.LANCZOS
+        )
+        if not self.actual_pixels.get():
+            available = (max(1, self.preview_canvas.winfo_width()),
+                         max(1, self.preview_canvas.winfo_height()))
+            image.thumbnail(available, preview_resampling)
+        scale = image.width / self._preview_image.width
+        self.preview_scale_info.config(
+            text="100% · 可滚动查看" if self.actual_pixels.get()
+            else f"适应窗口 · {scale:.0%}（显示灰色不代表输出灰度）",
+        )
+        if result and self.show_grid.get():
+            draw = ImageDraw.Draw(image)
+            x_scale = image.width / result.width
+            y_scale = image.height / result.height
+            for x in range(result.char_width, result.width, result.char_width):
+                px = round(x * x_scale)
+                draw.line((px, 0, px, image.height), fill=(70, 130, 180))
+            for y in range(result.char_height, result.height, result.char_height):
+                py = round(y * y_scale)
+                draw.line((0, py, image.width, py), fill=(70, 130, 180))
+        self.preview_photo = ImageTk.PhotoImage(image)
+        self.preview_canvas.delete("all")
+        self.preview_canvas.create_image(0, 0, anchor="nw", image=str(self.preview_photo))
+        self.preview_canvas.configure(scrollregion=(0, 0, image.width, image.height))
+
+    def preview_print_binary(self) -> None:
+        try:
+            image_path = self._image_file()
+            config = self._config()
+            options = self._binary_options()
+            threshold_text = (
+                "自动（线稿含浅线保护）"
+                if self.auto_threshold.get()
+                else str(self.threshold.get())
+            )
+        except (KeyError, ValueError, tk.TclError) as exc:
+            self._show_error(exc)
+            return
+
+        def worker() -> tuple[ConversionResult, np.ndarray, Image.Image]:
+            result = convert_image(image_path, config)
+            binary = binary_pixels_for_print(result, **options)
+            image = Image.fromarray((255 - binary * 255).astype(np.uint8))
+            return result, binary, image
+
+        def success(value: tuple[ConversionResult, np.ndarray, Image.Image]) -> None:
+            result, binary, image = value
+            self.result = result
+            self._display_image(image, force_nearest=True)
+            black_pixels = int(binary.sum())
+            total_pixels = binary.size
+            self.summary.config(text=(
+                f"打印二值预览：{result.width} × {result.height} 像素   "
+                f"阈值：{threshold_text}   "
+                f"黑点：{black_pixels:,}/{total_pixels:,}"
+            ))
+            self.status.set("正在显示最终写入打印数据的 1-bit 点阵")
+
+        self._run_background("正在生成二值预览...", worker, success)
+
+    def save_print_data(self) -> None:
+        try:
+            image_path = self._image_file()
+            config = self._config()
+            options = self._binary_options()
+            font_name = self.font_name.get()
+            output_dir = self.output_dir.get()
+        except (KeyError, ValueError, tk.TclError) as exc:
+            self._show_error(exc)
+            return
+
+        def worker() -> tuple[ConversionResult, Path, Path, Image.Image]:
+            result = convert_image(image_path, config)
+            text_path, binary_path = write_print_data_files(
+                result,
+                font_name,
+                output_dir,
+                **options,
+            )
+            binary = binary_pixels_for_print(result, **options)
+            image = Image.fromarray((255 - binary * 255).astype(np.uint8))
+            return result, text_path, binary_path, image
+
+        def success(value: tuple[ConversionResult, Path, Path, Image.Image]) -> None:
+            result, text_path, binary_path, image = value
+            self.result = result
+            self._display_image(image, force_nearest=True)
+            self.summary.config(text=(
+                f"打印文件：{result.width} × {result.height} 像素   "
+                f"每个数据行 48 个十六进制字节"
+            ))
+            self.status.set(f"已生成 {text_path.name} 和 {binary_path.name}")
+            messagebox.showinfo(
+                "保存完成",
+                f"已生成打印数据文件：\n{text_path}\n{binary_path}",
+            )
+
+        self._run_background("正在生成 TXT/BIN...", worker, success)
+
+    def generate_files(self) -> None:
+        try:
+            image_path = self._image_file()
+            config = self._config()
+            options = self._binary_options()
+            font_name = self.font_name.get()
+            output_dir = self.output_dir.get()
+        except (KeyError, ValueError, tk.TclError) as exc:
+            self._show_error(exc)
+            return
+
+        def worker() -> tuple[ConversionResult, Path, Path, int]:
+            result = convert_image(image_path, config)
+            h_path, c_path = write_c_files(
+                result,
+                font_name,
+                output_dir,
+                binarize=True,
+                **options,
+            )
+            binary_bytes = len(binarized_result_for_export(result, **options).data)
+            return result, h_path, c_path, binary_bytes
+
+        def success(value: tuple[ConversionResult, Path, Path, int]) -> None:
+            result, h_path, c_path, binary_bytes = value
+            self.result = result
+            self._display_image(preview_image(result), result)
+            self.summary.config(text=(
+                f"C/H 已保存最终二值数据   {result.width} × {result.height} 像素   "
+                f"1 位/像素，{binary_bytes:,} 字节"
+            ))
+            self.status.set(f"已生成 {h_path.name} 和 {c_path.name}")
+            messagebox.showinfo("生成完成", f"已生成：\n{h_path}\n{c_path}")
+
+        self._run_background("正在生成 C/H 文件...", worker, success)
+
+    def _show_error(self, error: Exception) -> None:
+        message = str(error) or error.__class__.__name__
+        self.status.set(f"错误：{message}")
+        messagebox.showerror("操作失败", message)
+
+
+FontGeneratorGUI = Img2PrinterApp
+
+
+def main() -> None:
+    root = tk.Tk()
+    Img2PrinterApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

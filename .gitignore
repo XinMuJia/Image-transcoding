@@ -1,0 +1,14 @@
+# Shared workspace: track only the image transcoding tool.
+# Add an exception here when introducing another project source file.
+/*
+!/.gitignore
+!/.gitattributes
+!/test2.py
+!/img2printer_core.py
+!/requirements.txt
+!/README_test2.md
+!/图片转码工具.spec
+!/tests/
+/tests/*
+!/tests/test_img2printer_core.py
+!/tests/test_ui_preview.py
