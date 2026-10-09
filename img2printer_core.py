@@ -99,7 +99,7 @@ def _flatten_to_rgb(source: Image.Image) -> Image.Image:
 
 
 def _color_aware_luminance(image: Image.Image) -> np.ndarray:
-    """Approximate MMJ's Lab-based color compensation without OpenCV."""
+    """Use MMJ-style chroma compensation with a neutral-gray-preserving base."""
     rgb = np.asarray(image.convert("RGB"), dtype=np.float64) / 255.0
     linear = np.where(
         rgb <= 0.04045,
@@ -118,7 +118,10 @@ def _color_aware_luminance(image: Image.Image) -> np.ndarray:
         return np.where(value > limit, np.cbrt(value), value / (3 * delta ** 2) + 4 / 29)
 
     fx, fy, fz = lab_curve(x), lab_curve(y), lab_curve(z)
-    lightness = (116 * fy - 16) * 255.0 / 100.0
+    # Encode luminance back into the input gray scale, rather than treating
+    # Lab L* as an sRGB gray value. Neutral RGB then agrees with an L image.
+    lightness = np.where(y <= 0.0031308, 12.92 * y,
+                         1.055 * np.power(y, 1 / 2.4) - 0.055) * 255.0
     channel_a = 500 * (fx - fy)
     channel_b = 200 * (fy - fz)
     chroma = np.hypot(channel_a, channel_b)
@@ -127,13 +130,10 @@ def _color_aware_luminance(image: Image.Image) -> np.ndarray:
     return np.rint(lightness - adjustment).clip(0, 255).astype(np.uint8)
 
 
-def _resize_image(image: Image.Image, target: tuple[int, int],
-                  preserve_levels: bool = False) -> Image.Image:
+def _resize_image(image: Image.Image, target: tuple[int, int]) -> Image.Image:
     if target == image.size:
         return image
-    if preserve_levels:
-        resampling = Image.Resampling.NEAREST
-    elif target[0] < image.width or target[1] < image.height:
+    if target[0] < image.width or target[1] < image.height:
         resampling = Image.Resampling.BOX
     else:
         resampling = Image.Resampling.BICUBIC
@@ -143,6 +143,17 @@ def _resize_image(image: Image.Image, target: tuple[int, int],
 def _line_art_luminance(image: Image.Image, target: tuple[int, int]) -> np.ndarray:
     """Use the same grayscale space before and after resizing line art."""
     return np.asarray(_resize_image(image.convert("L"), target), dtype=np.uint8)
+
+
+def _resize_photo(image: Image.Image, target: tuple[int, int]) -> Image.Image:
+    """Average shrinking axes; interpolate growing axes without skipping lines."""
+    if image.width != target[0]:
+        method = Image.Resampling.BOX if target[0] < image.width else Image.Resampling.BICUBIC
+        image = image.resize((target[0], image.height), method)
+    if image.height != target[1]:
+        method = Image.Resampling.BOX if target[1] < image.height else Image.Resampling.BICUBIC
+        image = image.resize((image.width, target[1]), method)
+    return image
 
 
 def load_pixels(image_path: str | Path, config: ConversionConfig) -> np.ndarray:
@@ -156,16 +167,16 @@ def load_pixels(image_path: str | Path, config: ConversionConfig) -> np.ndarray:
             if config.mode == "binary":
                 luminance = _line_art_luminance(image, target)
             else:
-                image = _resize_image(image, target, preserve_levels=True)
-                luminance = np.asarray(image, dtype=np.uint8)
+                luminance = np.asarray(_resize_photo(image, target), dtype=np.uint8)
         else:
             image = _flatten_to_rgb(source)
             target = _target_size(image, config)
             if config.mode == "binary":
                 luminance = _line_art_luminance(image, target)
             else:
-                image = _resize_image(image, target)
-                luminance = _color_aware_luminance(image)
+                # Resize before allocating floating-point color channels for
+                # large photos. Neutral RGB uses the same sampling as L.
+                luminance = _color_aware_luminance(_resize_photo(image, target))
 
         # Grid alignment belongs to storage, not image processing. Keep all
         # source pixels (including incomplete rightmost/bottommost cells).
@@ -267,7 +278,8 @@ def _effective_threshold(luminance: np.ndarray, threshold: int,
     return int(np.clip(base + black_boost, 0, 255))
 
 
-def _dither_binary(luminance: np.ndarray, threshold: int, dither: str) -> np.ndarray:
+def _dither_binary(luminance: np.ndarray, threshold: int, dither: str,
+                   full_error: bool = False) -> np.ndarray:
     if dither == "none":
         return (luminance < threshold).astype(np.uint8)
     if dither == "bayer":
@@ -283,7 +295,7 @@ def _dither_binary(luminance: np.ndarray, threshold: int, dither: str) -> np.nda
     work = luminance.astype(np.float64, copy=True)
     result = np.zeros(work.shape, dtype=np.uint8)
     height, width = work.shape
-    diffusion_strength = 0.78
+    diffusion_strength = 1.0 if full_error else 0.78
     base_offsets = {
         "floyd": ((1, 0, 7 / 16), (-1, 1, 3 / 16), (0, 1, 5 / 16), (1, 1, 1 / 16)),
         "atkinson": ((1, 0, 1 / 8), (2, 0, 1 / 8), (-1, 1, 1 / 8),
@@ -294,7 +306,9 @@ def _dither_binary(luminance: np.ndarray, threshold: int, dither: str) -> np.nda
         x_values = range(width) if left_to_right else range(width - 1, -1, -1)
         direction = 1 if left_to_right else -1
         for x in x_values:
-            old_value = float(np.clip(work[y, x], 0, 255))
+            old_value = float(work[y, x])
+            if not full_error:
+                old_value = min(255.0, max(0.0, old_value))
             new_value = 0.0 if old_value < threshold else 255.0
             result[y, x] = 1 if new_value == 0 else 0
             error = (old_value - new_value) * diffusion_strength
@@ -303,6 +317,32 @@ def _dither_binary(luminance: np.ndarray, threshold: int, dither: str) -> np.nda
                 if 0 <= nx < width and 0 <= ny < height:
                     work[ny, nx] += error * weight
     return result
+
+
+def _photo_floyd(luminance: np.ndarray, threshold: int,
+                 auto_threshold: bool, black_boost: int) -> np.ndarray:
+    """Tone adjustment followed by full-precision, full-error Floyd diffusion."""
+    base = threshold
+    if auto_threshold:
+        # A photo is not foreground/background segmentation. Limit Otsu's
+        # influence, and don't turn a near-uniform patch into middle gray.
+        low, high = np.percentile(luminance, (5, 95))
+        base = (int(np.clip(calculate_otsu_threshold(luminance), 112, 144))
+                if high - low >= 32 else 128)
+    tone = int(np.clip(base + black_boost, 0, 255))
+    # Moving only the diffusion decision threshold barely changes average
+    # density when error is conserved. Adjust tones instead, keeping pure
+    # white/black endpoints intact. Manual 128 + boost 0 leaves the tone
+    # curve unchanged, apart from the near-black floor below.
+    gamma = 2.0 ** ((tone - 128) / 128.0)
+    # Near-black flat fills (e.g. RGB 1,1,1) otherwise acquire isolated white
+    # dots merely to reproduce a <1.2% brightness difference. Snap only 0..3
+    # before diffusion; don't erase white output dots or genuine highlights.
+    # Do this after choosing the tone curve so background exposure is stable.
+    normalized = luminance.astype(np.float64) / 255.0
+    normalized[luminance <= 3] = 0.0
+    work = 255.0 * np.power(normalized, gamma)
+    return _dither_binary(work, 128, "floyd", full_error=True)
 
 
 def _continuous_dark_strokes(luminance: np.ndarray) -> np.ndarray:
@@ -487,7 +527,9 @@ def binary_pixels_for_print(result: ConversionResult, threshold: int = 128,
         raise ValueError(f"unsupported mode: {result.mode}")
     if enhance_details:
         luminance = enhance_local_contrast(luminance)
-    if dither != "none":
+    if result.mode == "original" and dither == "floyd":
+        return _photo_floyd(luminance, threshold, auto_threshold, black_boost)
+    if result.mode != "original" and dither != "none":
         luminance = _quantize_luminance_levels(luminance, levels=12)
     effective_threshold = _effective_threshold(
         luminance,

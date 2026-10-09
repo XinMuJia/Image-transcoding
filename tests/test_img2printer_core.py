@@ -1,6 +1,7 @@
 import re
 import tempfile
 import unittest
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -79,7 +80,7 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(result.bits_per_pixel, 8)
         self.assertEqual(result.data, bytes([0, 64, 255, 255, 128, 1]))
 
-    def test_original_resize_does_not_create_new_gray_levels(self):
+    def test_original_enlargement_interpolates_gray_levels(self):
         pixels = np.array([[0, 96], [160, 255]], dtype=np.uint8)
         Image.fromarray(pixels).save(self.image_path)
         config = ConversionConfig(
@@ -91,7 +92,133 @@ class ConversionTests(unittest.TestCase):
         result = convert_image(self.image_path, config)
         self.assertEqual((result.width, result.height), (4, 4))
         self.assertEqual(len(result.data), 16)
-        self.assertEqual(set(np.unique(result.pixels)), {0, 96, 160, 255})
+        self.assertGreater(len(np.unique(result.pixels)), 4)
+        self.assertEqual(int(result.pixels[0, 0]), 0)
+        self.assertEqual(int(result.pixels[-1, -1]), 255)
+
+    def test_photo_gray_and_neutral_rgb_match_at_all_sizes(self):
+        pixels = np.tile(np.arange(256, dtype=np.uint8), (16, 1))
+        for size in ((None, None), (113, 7), (300, 24), (113, 24)):
+            results = []
+            for image in (Image.fromarray(pixels), Image.fromarray(pixels).convert("RGB")):
+                image.save(self.image_path)
+                results.append(convert_image(self.image_path, ConversionConfig(
+                    mode="original", resize_width=size[0], resize_height=size[1],
+                )))
+            with self.subTest(size=size):
+                np.testing.assert_array_equal(results[0].pixels, results[1].pixels)
+                np.testing.assert_array_equal(
+                    binary_pixels_for_print(results[0], dither="floyd", auto_threshold=True,
+                                            enhance_details=True, black_boost=12),
+                    binary_pixels_for_print(results[1], dither="floyd", auto_threshold=True,
+                                            enhance_details=True, black_boost=12),
+                )
+
+    def test_photo_shrinking_keeps_thin_stripe_coverage(self):
+        stripes = np.tile(np.array([0, 255], dtype=np.uint8), (16, 384))
+        for pixels, target in ((stripes, (384, 16)), (stripes.T, (16, 384)),
+                               (stripes, (384, 32))):
+            with self.subTest(target=target):
+                Image.fromarray(pixels).save(self.image_path)
+                result = convert_image(self.image_path, ConversionConfig(
+                    mode="original", resize_width=target[0], resize_height=target[1],
+                ))
+                self.assertEqual((result.width, result.height), target)
+                self.assertAlmostEqual(float(result.pixels.mean()), 128, delta=1)
+                binary = binary_pixels_for_print(result, dither="floyd")
+                self.assertAlmostEqual(float(binary.mean()), 0.5, delta=0.02)
+
+    def test_photo_floyd_preserves_patch_density_and_endpoints(self):
+        for gray in (0, 16, 32, 64, 128, 192, 224, 240, 255):
+            Image.new("L", (96, 64), gray).save(self.image_path)
+            result = convert_image(self.image_path, ConversionConfig(
+                mode="original", resize_width=None, resize_height=None,
+            ))
+            for auto in (False, True):
+                with self.subTest(gray=gray, auto=auto):
+                    binary = binary_pixels_for_print(result, dither="floyd", auto_threshold=auto)
+                    self.assertAlmostEqual(float(binary.mean()), (255 - gray) / 255, delta=0.015)
+                    if gray in (0, 255):
+                        for boost in (-64, 12, 64):
+                            adjusted = binary_pixels_for_print(
+                                result, dither="floyd", auto_threshold=auto,
+                                enhance_details=True, black_boost=boost,
+                            )
+                            self.assertTrue(np.all(adjusted == (1 if gray == 0 else 0)))
+
+    def test_photo_floyd_preserves_nearby_gray_levels(self):
+        densities = []
+        for gray in (120, 124, 128, 132):
+            Image.new("L", (96, 64), gray).save(self.image_path)
+            result = convert_image(self.image_path, ConversionConfig(
+                mode="original", resize_width=None, resize_height=None,
+            ))
+            densities.append(float(binary_pixels_for_print(result, dither="floyd").mean()))
+        self.assertTrue(all(a > b for a, b in pairwise(densities)))
+
+    def test_photo_floyd_near_black_fills_have_no_white_speckles(self):
+        for gray in (0, 1, 2, 3):
+            Image.new("L", (96, 64), gray).save(self.image_path)
+            result = convert_image(self.image_path, ConversionConfig(
+                mode="original", resize_width=None, resize_height=None,
+            ))
+            original = result.luminance.copy()
+            for auto in (False, True):
+                for boost in (-12, 0, 12):
+                    with self.subTest(gray=gray, auto=auto, boost=boost):
+                        binary = binary_pixels_for_print(
+                            result, dither="floyd", auto_threshold=auto,
+                            enhance_details=True, black_boost=boost,
+                        )
+                        self.assertTrue(np.all(binary == 1))
+            np.testing.assert_array_equal(result.luminance, original)
+            np.testing.assert_array_equal(result.pixels, original)
+
+    def test_photo_floyd_keeps_gray_highlights_and_white_details(self):
+        pixels = np.ones((96, 96), dtype=np.uint8)
+        pixels[24:48, 24:72] = 48
+        pixels[56:72, 24:72] = 96
+        pixels[80, 48] = 255
+        Image.fromarray(pixels).save(self.image_path)
+        result = convert_image(self.image_path, ConversionConfig(
+            mode="original", resize_width=None, resize_height=None,
+        ))
+        for enhance in (False, True):
+            binary = binary_pixels_for_print(
+                result, dither="floyd", auto_threshold=True,
+                enhance_details=enhance, black_boost=12,
+            )
+            self.assertEqual(int(binary[80, 48]), 0)
+            self.assertGreater(float(binary[24:48, 24:72].mean()), 0.6)
+            self.assertLess(float(binary[24:48, 24:72].mean()), 0.95)
+            self.assertLess(float(binary[56:72, 24:72].mean()), 0.8)
+
+    def test_photo_near_black_floor_does_not_change_manual_no_dither(self):
+        pixels = np.array([[0, 1, 2, 3, 4, 5, 16, 255]], dtype=np.uint8)
+        Image.fromarray(pixels).save(self.image_path)
+        result = convert_image(self.image_path, ConversionConfig(
+            mode="original", resize_width=None, resize_height=None,
+        ))
+        np.testing.assert_array_equal(
+            binary_pixels_for_print(result, threshold=2, dither="none"),
+            (pixels < 2).astype(np.uint8),
+        )
+
+    def test_photo_floyd_tone_controls_remain_effective(self):
+        Image.new("L", (96, 64), 160).save(self.image_path)
+        result = convert_image(self.image_path, ConversionConfig(
+            mode="original", resize_width=None, resize_height=None,
+        ))
+        thresholds = [int(binary_pixels_for_print(result, dither="floyd", threshold=t).sum())
+                      for t in (64, 128, 192)]
+        self.assertLess(thresholds[0], thresholds[1])
+        self.assertLess(thresholds[1], thresholds[2])
+        for auto in (False, True):
+            densities = [int(binary_pixels_for_print(
+                result, dither="floyd", auto_threshold=auto, black_boost=b,
+            ).sum()) for b in (-12, 0, 12)]
+            self.assertLess(densities[0], densities[1])
+            self.assertLess(densities[1], densities[2])
 
     def test_color_input_uses_lab_aware_grayscale(self):
         pixels = np.array([[[255, 0, 0], [0, 255, 255], [0, 0, 0], [255, 255, 255]]], dtype=np.uint8)
@@ -623,6 +750,35 @@ class PrintDataTests(unittest.TestCase):
                 for value in re.findall(r"0x([0-9A-F]{2})", c_path.read_text(encoding="ascii"))
             )
             self.assertEqual(c_bytes, exported.data)
+
+    def test_photo_floyd_all_exports_match_with_default_and_manual_options(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "photo.png"
+            values = np.tile(np.arange(384, dtype=np.uint16) * 255 // 383, (17, 1)).astype(np.uint8)
+            rgb = np.stack((values, np.roll(values, 50, axis=1), 255 - values), axis=2)
+            Image.fromarray(rgb).save(source)
+            result = convert_image(source, ConversionConfig(
+                mode="original", resize_width=None, resize_height=None,
+            ))
+            for auto, threshold, boost, enhance in ((True, 128, 12, True), (False, 160, -5, False)):
+                with self.subTest(auto=auto):
+                    options = {"dither": "floyd", "auto_threshold": auto, "threshold": threshold,
+                               "black_boost": boost, "enhance_details": enhance}
+                    binary = binary_pixels_for_print(result, **options)
+                    preview = np.asarray(print_preview_image(result, **options))
+                    np.testing.assert_array_equal(preview, 255 - binary * 255)
+                    expected = np.packbits(binary, axis=1, bitorder="big").tobytes()
+                    txt_path, bin_path = write_print_data_files(result, "photo", temp_dir, **options)
+                    command = bin_path.read_bytes()
+                    self.assertEqual(command, bytes.fromhex(txt_path.read_text(encoding="ascii")))
+                    self.assertEqual(command[8:-3], expected)
+                    self.assertEqual(command[-3:], PRINT_DATA_TAIL)
+                    self.assertEqual(len(command), 8 + 48 * 17 + 3)
+                    _, c_path = write_c_files(result, "photo", temp_dir, binarize=True, **options)
+                    c_bytes = bytes(int(v, 16) for v in re.findall(
+                        r"0x([0-9A-F]{2})", c_path.read_text(encoding="ascii"),
+                    ))
+                    self.assertEqual(c_bytes, expected)
 
     def test_threshold_changes_bayer_output(self):
         with tempfile.TemporaryDirectory() as temp_dir:
