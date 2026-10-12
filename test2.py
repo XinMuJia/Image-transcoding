@@ -831,7 +831,7 @@ class Img2PrinterApp:
             self._display_image(image, force_nearest=True)
             self.summary.config(text=(
                 f"打印文件：{result.width} × {result.height} 像素   "
-                f"每个数据行 48 个十六进制字节"
+                f"每个数据行 {(result.width + 7) // 8} 个十六进制字节"
             ))
             self.status.set(f"已生成 {text_path.name} 和 {binary_path.name}")
             messagebox.showinfo(

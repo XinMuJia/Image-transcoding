@@ -10,9 +10,8 @@ from PIL import Image
 
 MODES = {"original": 8, "binary": 1}
 DITHER_METHODS = {"none", "floyd", "bayer", "atkinson"}
-PRINT_RASTER_WIDTH = 384
-PRINT_RASTER_BYTES_PER_ROW = PRINT_RASTER_WIDTH // 8
-PRINT_DATA_TAIL = bytes((0x0D, 0x0A, 0x0C))
+PRINT_MAX_ROW_BYTES = 48
+PRINT_MAX_ROWS = 255
 
 
 @dataclass(frozen=True)
@@ -510,7 +509,7 @@ def binary_pixels_for_print(result: ConversionResult, threshold: int = 128,
                             dither: str = "none", auto_threshold: bool = False,
                             enhance_details: bool = False,
                             black_boost: int = 0) -> np.ndarray:
-    """Return the exact 1-bit pixels used by GS v 0 export."""
+    """Return the exact 1-bit pixels used by the printer raster export."""
     if not 0 <= threshold <= 255:
         raise ValueError("print threshold must be between 0 and 255")
     if dither not in DITHER_METHODS:
@@ -589,26 +588,17 @@ def print_preview_image(result: ConversionResult, threshold: int = 128,
     return Image.fromarray(luminance.astype(np.uint8))
 
 
-def build_gs_v_0_data(result: ConversionResult, mode: int = 0,
-                      threshold: int = 128, dither: str = "none",
+def build_dc2_star_data(result: ConversionResult, threshold: int = 128, dither: str = "none",
                       auto_threshold: bool = False,
                       enhance_details: bool = False,
                       black_boost: int = 0) -> bytes:
-    """Build an ESC/POS GS v 0 raster command for a 384-dot print head."""
-    if result.width != PRINT_RASTER_WIDTH:
-        raise ValueError(f"print data width must be exactly {PRINT_RASTER_WIDTH} pixels")
-    if result.height < 1 or result.height > 0xFFFF:
-        raise ValueError("print data height must be between 1 and 65535 pixels")
-    if mode not in (0, 1, 2, 3):
-        raise ValueError("GS v 0 mode must be 0, 1, 2, or 3")
+    """Build DC2 * chunks, each containing at most 255 raster rows."""
+    if not 1 <= result.width <= PRINT_MAX_ROW_BYTES * 8:
+        raise ValueError("打印数据宽度必须为1~384像素(每行最多48字节)")
+    if result.height < 1:
+        raise ValueError("打印数据高度必须大于0")
     height = result.height
-    header = bytes((
-        0x1D, 0x76, 0x30, mode,
-        PRINT_RASTER_BYTES_PER_ROW & 0xFF,
-        (PRINT_RASTER_BYTES_PER_ROW >> 8) & 0xFF,
-        height & 0xFF,
-        (height >> 8) & 0xFF,
-    ))
+    row_bytes = (result.width + 7) // 8
     binary_pixels = binary_pixels_for_print(
         result,
         threshold,
@@ -617,38 +607,54 @@ def build_gs_v_0_data(result: ConversionResult, mode: int = 0,
         enhance_details,
         black_boost,
     )
+    if binary_pixels.shape != (height, result.width):
+        raise ValueError("pixel dimensions do not match the print image dimensions")
     raster = np.packbits(binary_pixels, axis=1, bitorder="big").tobytes()
-    expected_size = PRINT_RASTER_BYTES_PER_ROW * height
+    expected_size = row_bytes * height
     if len(raster) != expected_size:
         raise ValueError("packed print data has an unexpected size")
-    return header + raster + PRINT_DATA_TAIL
+    chunks = bytearray()
+    for row in range(0, height, PRINT_MAX_ROWS):
+        chunk_rows = min(PRINT_MAX_ROWS, height - row)
+        chunks.extend((0x12, 0x2A, chunk_rows, row_bytes))
+        chunks.extend(raster[row * row_bytes:(row + chunk_rows) * row_bytes])
+    return bytes(chunks)
 
 
-def format_gs_v_0_text(result: ConversionResult, mode: int = 0,
-                       threshold: int = 128, dither: str = "none",
+def format_dc2_star_text(result: ConversionResult, threshold: int = 128, dither: str = "none",
                        auto_threshold: bool = False,
                        enhance_details: bool = False,
                        black_boost: int = 0) -> str:
-    """Format GS v 0 bytes as readable hex with one 48-byte raster row per line."""
-    data = build_gs_v_0_data(
+    """Format each chunk header followed by its raster rows."""
+    data = build_dc2_star_data(
         result,
-        mode=mode,
         threshold=threshold,
         dither=dither,
         auto_threshold=auto_threshold,
         enhance_details=enhance_details,
         black_boost=black_boost,
     )
-    return _format_gs_v_0_bytes(data)
+    return _format_dc2_star_bytes(data)
 
 
-def _format_gs_v_0_bytes(data: bytes) -> str:
-    lines = [" ".join(f"{byte:02X}" for byte in data[:8])]
-    payload = data[8:-len(PRINT_DATA_TAIL)]
-    for offset in range(0, len(payload), PRINT_RASTER_BYTES_PER_ROW):
-        row = payload[offset:offset + PRINT_RASTER_BYTES_PER_ROW]
-        lines.append(" ".join(f"{byte:02X}" for byte in row))
-    lines.append(" ".join(f"{byte:02X}" for byte in PRINT_DATA_TAIL))
+def _format_dc2_star_bytes(data: bytes) -> str:
+    lines = []
+    offset = 0
+    while offset < len(data):
+        header = data[offset:offset + 4]
+        if len(header) != 4 or header[:2] != b"\x12\x2a":
+            raise ValueError("invalid DC2 * header")
+        rows, row_bytes = header[2:]
+        if not 1 <= rows <= PRINT_MAX_ROWS or not 1 <= row_bytes <= PRINT_MAX_ROW_BYTES:
+            raise ValueError("invalid DC2 * dimensions")
+        end = offset + 4 + rows * row_bytes
+        if end > len(data):
+            raise ValueError("truncated DC2 * raster data")
+        lines.append(" ".join(f"{byte:02X}" for byte in header))
+        for row_offset in range(offset + 4, end, row_bytes):
+            row = data[row_offset:row_offset + row_bytes]
+            lines.append(" ".join(f"{byte:02X}" for byte in row))
+        offset = end
     return "\n".join(lines) + "\n"
 
 
@@ -682,7 +688,7 @@ def write_print_data_files(result: ConversionResult, font_name: str,
         raise ValueError("output directory is required")
     output_path = Path(output_text).expanduser()
     output_path.mkdir(parents=True, exist_ok=True)
-    data = build_gs_v_0_data(
+    data = build_dc2_star_data(
         result,
         threshold=threshold,
         dither=dither,
@@ -693,7 +699,7 @@ def write_print_data_files(result: ConversionResult, font_name: str,
     text_path = output_path / f"{font_name}.txt"
     binary_path = output_path / f"{font_name}.bin"
     text_path.write_text(
-        _format_gs_v_0_bytes(data),
+        _format_dc2_star_bytes(data),
         encoding="ascii",
         newline="\n",
     )
