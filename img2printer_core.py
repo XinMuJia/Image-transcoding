@@ -2,8 +2,9 @@
 
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 from PIL import Image
@@ -44,6 +45,11 @@ class ConversionResult:
     rows: int
     bits_per_pixel: int
     mode: str
+    char_width: int = 8
+    char_height: int = 1
+    # Keep Optional for PyCharm's generated dataclass constructor inference.
+    luminance: Optional[np.ndarray] = field(default=None)  # noqa: UP045
+    clean_line_noise: bool = False
 
     @property
     def total_chars(self) -> int:
@@ -52,11 +58,6 @@ class ConversionResult:
     @property
     def bytes_per_char(self) -> int:
         return (self.char_width * self.bits_per_pixel + 7) // 8 * self.char_height
-
-    char_width: int = 8
-    char_height: int = 1
-    luminance: np.ndarray | None = None
-    clean_line_noise: bool = False
 
 
 def validate_config(config: ConversionConfig) -> None:
@@ -419,7 +420,7 @@ def quantize_pixels(luminance: np.ndarray, config: ConversionConfig) -> np.ndarr
             working_luminance = _quantize_luminance_levels(
                 working_luminance,
                 levels=12,
-        )
+            )
         threshold = _effective_threshold(
             working_luminance,
             config.threshold,
@@ -588,11 +589,19 @@ def print_preview_image(result: ConversionResult, threshold: int = 128,
     return Image.fromarray(luminance.astype(np.uint8))
 
 
+def validate_print_chunk_height(chunk_height: int) -> None:
+    if (not isinstance(chunk_height, int) or isinstance(chunk_height, bool)
+            or not 1 <= chunk_height <= PRINT_MAX_ROWS):
+        raise ValueError("每包高度必须为1~255像素的整数")
+
+
 def build_dc2_star_data(result: ConversionResult, threshold: int = 128, dither: str = "none",
                       auto_threshold: bool = False,
                       enhance_details: bool = False,
-                      black_boost: int = 0) -> bytes:
-    """Build DC2 * chunks, each containing at most 255 raster rows."""
+                      black_boost: int = 0,
+                      chunk_height: int = PRINT_MAX_ROWS) -> bytes:
+    """Binarize the whole image, then split into the requested DC2 * row count."""
+    validate_print_chunk_height(chunk_height)
     if not 1 <= result.width <= PRINT_MAX_ROW_BYTES * 8:
         raise ValueError("打印数据宽度必须为1~384像素(每行最多48字节)")
     if result.height < 1:
@@ -614,8 +623,8 @@ def build_dc2_star_data(result: ConversionResult, threshold: int = 128, dither: 
     if len(raster) != expected_size:
         raise ValueError("packed print data has an unexpected size")
     chunks = bytearray()
-    for row in range(0, height, PRINT_MAX_ROWS):
-        chunk_rows = min(PRINT_MAX_ROWS, height - row)
+    for row in range(0, height, chunk_height):
+        chunk_rows = min(chunk_height, height - row)
         chunks.extend((0x12, 0x2A, chunk_rows, row_bytes))
         chunks.extend(raster[row * row_bytes:(row + chunk_rows) * row_bytes])
     return bytes(chunks)
@@ -624,7 +633,8 @@ def build_dc2_star_data(result: ConversionResult, threshold: int = 128, dither: 
 def format_dc2_star_text(result: ConversionResult, threshold: int = 128, dither: str = "none",
                        auto_threshold: bool = False,
                        enhance_details: bool = False,
-                       black_boost: int = 0) -> str:
+                       black_boost: int = 0,
+                       chunk_height: int = PRINT_MAX_ROWS) -> str:
     """Format each chunk header followed by its raster rows."""
     data = build_dc2_star_data(
         result,
@@ -633,6 +643,7 @@ def format_dc2_star_text(result: ConversionResult, threshold: int = 128, dither:
         auto_threshold=auto_threshold,
         enhance_details=enhance_details,
         black_boost=black_boost,
+        chunk_height=chunk_height,
     )
     return _format_dc2_star_bytes(data)
 
@@ -662,7 +673,8 @@ def write_print_data_text(result: ConversionResult, font_name: str,
                           output_dir: str | Path, threshold: int = 128,
                           dither: str = "none", auto_threshold: bool = False,
                           enhance_details: bool = False,
-                          black_boost: int = 0) -> Path:
+                          black_boost: int = 0,
+                          chunk_height: int = PRINT_MAX_ROWS) -> Path:
     text_path, _ = write_print_data_files(
         result,
         font_name,
@@ -672,6 +684,7 @@ def write_print_data_text(result: ConversionResult, font_name: str,
         auto_threshold=auto_threshold,
         enhance_details=enhance_details,
         black_boost=black_boost,
+        chunk_height=chunk_height,
     )
     return text_path
 
@@ -680,9 +693,10 @@ def write_print_data_files(result: ConversionResult, font_name: str,
                            output_dir: str | Path, threshold: int = 128,
                            dither: str = "none", auto_threshold: bool = False,
                            enhance_details: bool = False,
-                           black_boost: int = 0) -> tuple[Path, Path]:
+                           black_boost: int = 0,
+                           chunk_height: int = PRINT_MAX_ROWS) -> tuple[Path, Path]:
     """Write matching readable TXT and raw BIN print-command files."""
-    font_name = validate_c_identifier(font_name)
+    font_name = validate_print_file_name(font_name)
     output_text = str(output_dir).strip()
     if not output_text:
         raise ValueError("output directory is required")
@@ -695,6 +709,7 @@ def write_print_data_files(result: ConversionResult, font_name: str,
         auto_threshold=auto_threshold,
         enhance_details=enhance_details,
         black_boost=black_boost,
+        chunk_height=chunk_height,
     )
     text_path = output_path / f"{font_name}.txt"
     binary_path = output_path / f"{font_name}.bin"
@@ -705,6 +720,19 @@ def write_print_data_files(result: ConversionResult, font_name: str,
     )
     binary_path.write_bytes(data)
     return text_path, binary_path
+
+
+def validate_print_file_name(name: str) -> str:
+    """Validate a Windows file stem without imposing C identifier rules."""
+    name = name.strip()
+    if not name:
+        raise ValueError("文件名称不能为空")
+    if re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or name.endswith("."):
+        raise ValueError('文件名称不能包含 <>:"/\\|?*、控制字符或以句点结尾')
+    device_name = name.split(".", 1)[0].rstrip().upper()
+    if re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]", device_name):
+        raise ValueError("文件名称不能使用 Windows 保留名称")
+    return name
 
 
 def validate_c_identifier(name: str) -> str:
@@ -748,6 +776,7 @@ def write_c_files(result: ConversionResult, font_name: str,
     }[result.mode]
     h_path = output_path / f"{font_name}.h"
     c_path = output_path / f"{font_name}.c"
+    # noinspection SpellCheckingInspection
     header = f"""#ifndef {guard}
 #define {guard}
 

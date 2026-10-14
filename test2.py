@@ -1,5 +1,8 @@
 """Desktop UI for the Image Transcoding Tool."""
 
+import json
+import os
+import tempfile
 import tkinter as tk
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -11,12 +14,14 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps, ImageTk
 
 from img2printer_core import (
+    PRINT_MAX_ROWS,
     ConversionConfig,
     ConversionResult,
     binarized_result_for_export,
     binary_pixels_for_print,
     convert_image,
     preview_image,
+    validate_print_chunk_height,
     write_c_files,
     write_print_data_files,
 )
@@ -47,6 +52,45 @@ def call_without_args(callback: Callable[[], T]) -> T:
     return callback()
 
 
+def output_settings_path() -> Path:
+    base = os.environ.get("LOCALAPPDATA")
+    return (Path(base) if base else Path.home() / "AppData" / "Local") / "Img2Printer" / "settings.json"
+
+
+def load_output_directory(settings_path: Path) -> str:
+    """Read preferences without probing a potentially unavailable output drive."""
+    try:
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        directory = settings.get("output_dir") if isinstance(settings, dict) else None
+        if isinstance(directory, str) and directory.strip():
+            return directory.strip()
+    except (OSError, ValueError):
+        pass
+    return str(Path.cwd())
+
+
+def save_output_directory(settings_path: Path, directory: str) -> str | None:
+    """Atomically save preferences; return an error for the GUI to report."""
+    temporary_path: Path | None = None
+    try:
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=settings_path.parent, delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            json.dump({"output_dir": directory}, temporary, ensure_ascii=False, indent=2)
+        temporary_path.replace(settings_path)
+    except OSError as exc:
+        return str(exc)
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return None
+
+
 def load_original_preview(image_path: Path,
                           actual_pixels: bool = False) -> tuple[Image.Image, tuple[int, int]]:
     """Decode a bounded preview or full resolution for actual-pixel inspection."""
@@ -70,15 +114,18 @@ def load_original_preview(image_path: Path,
 
 
 class Img2PrinterApp:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, settings_path: Path | None = None) -> None:
         self.root = root
         self.root.title("图片转码工具")
         self.root.geometry("940x720")
         self.root.minsize(840, 640)
 
         self.image_path = tk.StringVar()
-        self.output_dir = tk.StringVar(value=str(Path.cwd()))
+        self._settings_path = settings_path if settings_path is not None else output_settings_path()
+        self._last_output_dir = load_output_directory(self._settings_path)
+        self.output_dir = tk.StringVar(value=self._last_output_dir)
         self.font_name = tk.StringVar(value="my_font")
+        self.print_chunk_height = tk.StringVar(value=str(PRINT_MAX_ROWS))
         self.mode = tk.StringVar(value="binary")
         self._last_mode = self.mode.get()
         self.dither_label = tk.StringVar(value="Floyd-Steinberg")
@@ -107,7 +154,12 @@ class Img2PrinterApp:
         self._preview_result: ConversionResult | None = None
         self._preview_nearest = False
         self._preview_is_original = False
+        self._preview_render_key: tuple[object, ...] | None = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="image-converter")
+        self._settings_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="output-settings")
+        self._settings_future: Future[str | None] | None = None
+        self._settings_timer: str | None = None
+        self._settings_poll_timer: str | None = None
         self._active_future: Future[Any] | None = None
         self._busy = False
         self._closed = False
@@ -126,9 +178,12 @@ class Img2PrinterApp:
         # Use explicit scrollbar elements so the Windows theme cannot hide
         # the thumb or ignore its contrast colors.
         self._scrollbar_arrow_images: list[tk.PhotoImage] = []
+        # Tk uses compass initials for fill directions.
+        # noinspection SpellCheckingInspection
+        scrollbar_sticky = "nswe"
         for direction, first_arrow, last_arrow in (
-            ("Horizontal", "leftarrow", "rightarrow"),
-            ("Vertical", "uparrow", "downarrow"),
+            ("Horizontal", "left_arrow", "right_arrow"),
+            ("Vertical", "up_arrow", "down_arrow"),
         ):
             base = f"{direction}.Scrollbar"
             element = f"Preview.{base}"
@@ -139,10 +194,11 @@ class Img2PrinterApp:
                         style.element_create(name, "from", "clam", f"{base}.{part}")
                     else:
                         arrow = tk.PhotoImage(width=14, height=14)
-                        arrow.put("white", to=(0, 0, 14, 14))
+                        white_row = "{" + " ".join(["white"] * 14) + "}"
+                        arrow.put(" ".join([white_row] * 14))
                         for depth in range(4):
                             for offset in range(-depth, depth + 1):
-                                axis = 4 + depth if part in ("leftarrow", "uparrow") else 9 - depth
+                                axis = 4 + depth if part in ("left_arrow", "up_arrow") else 9 - depth
                                 x, y = ((axis, 7 + offset) if direction == "Horizontal"
                                         else (7 + offset, axis))
                                 arrow.put("black", to=(x, y))
@@ -151,14 +207,14 @@ class Img2PrinterApp:
             horizontal = direction == "Horizontal"
             style_name = f"Preview.{direction}.TScrollbar"
             style.layout(style_name, [(f"{element}.trough", {
-                "sticky": "nswe", "children": [
+                "sticky": scrollbar_sticky, "children": [
                     (f"{element}.{first_arrow}", {
-                        "side": "left" if horizontal else "top", "sticky": "nswe",
+                        "side": "left" if horizontal else "top", "sticky": scrollbar_sticky,
                     }),
                     (f"{element}.{last_arrow}", {
-                        "side": "right" if horizontal else "bottom", "sticky": "nswe",
+                        "side": "right" if horizontal else "bottom", "sticky": scrollbar_sticky,
                     }),
-                    (f"{element}.thumb", {"sticky": "nswe"}),
+                    (f"{element}.thumb", {"sticky": scrollbar_sticky}),
                 ],
             })])
             style.configure(style_name, background="#000000", troughcolor="#ffffff",
@@ -328,17 +384,19 @@ class Img2PrinterApp:
     def _build_resize_section(self, parent: ttk.Frame, row: int = 0) -> None:
         frame = ttk.LabelFrame(parent, text="图像尺寸", padding=8, style="Section.TLabelframe")
         frame.grid(row=row, column=0, sticky="ew", pady=(0, 6))
-        self.resize_check = ttk.Checkbutton(frame, text="调整尺寸", variable=self.enable_resize,
+        options_row = ttk.Frame(frame)
+        options_row.grid(row=0, column=0, columnspan=2, sticky="w")
+        self.resize_check = ttk.Checkbutton(options_row, text="调整尺寸", variable=self.enable_resize,
                                             command=self._update_controls)
-        self.resize_check.grid(row=0, column=0, columnspan=2, sticky="w")
+        self.resize_check.grid(row=0, column=0, sticky="w")
+        self.aspect_check = ttk.Checkbutton(options_row, text="保持原始比例", variable=self.preserve_aspect)
+        self.aspect_check.grid(row=0, column=1, sticky="w", padx=(12, 0))
         ttk.Label(frame, text="最大宽度").grid(row=1, column=0, sticky="w", pady=(6, 0))
         self.width_entry = ttk.Spinbox(frame, from_=1, to=16384, textvariable=self.resize_width, width=10)
         self.width_entry.grid(row=1, column=1, sticky="w", pady=(6, 0))
         ttk.Label(frame, text="最大高度").grid(row=2, column=0, sticky="w", pady=(6, 0))
         self.height_entry = ttk.Spinbox(frame, from_=1, to=16384, textvariable=self.resize_height, width=10)
         self.height_entry.grid(row=2, column=1, sticky="w", pady=(6, 0))
-        self.aspect_check = ttk.Checkbutton(frame, text="保持原始比例", variable=self.preserve_aspect)
-        self.aspect_check.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
 
     def _build_output_section(self, parent: ttk.Frame, row: int = 0) -> None:
         frame = ttk.LabelFrame(parent, text="文件参数", padding=8, style="Section.TLabelframe")
@@ -350,8 +408,17 @@ class Img2PrinterApp:
         path_row = ttk.Frame(frame)
         path_row.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
         path_row.columnconfigure(0, weight=1)
-        ttk.Entry(path_row, textvariable=self.output_dir).grid(row=0, column=0, sticky="ew")
+        # Fixed requested width prevents long paths from resizing the preview.
+        ttk.Entry(path_row, textvariable=self.output_dir, width=24).grid(row=0, column=0, sticky="ew")
         ttk.Button(path_row, text="...", width=3, command=self.browse_output_dir).grid(row=0, column=1, padx=(4, 0))
+        ttk.Label(frame, text="每包高度").grid(row=2, column=0, sticky="w", pady=(8, 0))
+        packet_row = ttk.Frame(frame)
+        packet_row.grid(row=2, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
+        self.chunk_height_entry = ttk.Spinbox(
+            packet_row, from_=1, to=PRINT_MAX_ROWS, textvariable=self.print_chunk_height, width=6,
+        )
+        self.chunk_height_entry.grid(row=0, column=0, sticky="w")
+        ttk.Label(packet_row, text="像素（仅 TXT/BIN）").grid(row=0, column=1, padx=(6, 0))
 
     def _build_preview(self, parent: ttk.Frame) -> None:
         frame = ttk.LabelFrame(parent, text="预览", padding=8, style="Section.TLabelframe")
@@ -434,6 +501,7 @@ class Img2PrinterApp:
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self.mode.trace_add("write", self._mode_changed)
         self.dither_label.trace_add("write", self._setting_changed)
+        self.output_dir.trace_add("write", self._output_directory_changed)
 
     def _mode_changed(self, _name: str, _index: str, _operation: str) -> object:
         mode = self.mode.get()
@@ -455,7 +523,13 @@ class Img2PrinterApp:
     def _close(self) -> None:
         if self._closed:
             return
+        self._remember_output_directory()
         self._closed = True
+        if self._settings_timer is not None:
+            self.root.after_cancel(self._settings_timer)
+        if self._settings_poll_timer is not None:
+            self.root.after_cancel(self._settings_poll_timer)
+        self._settings_executor.shutdown(wait=False, cancel_futures=False)
         if self._active_future is not None:
             self._active_future.cancel()
         self._executor.shutdown(wait=False, cancel_futures=True)
@@ -486,7 +560,7 @@ class Img2PrinterApp:
             if self._closed:
                 return
             if not future.done():
-                self.root.after(25, poll)
+                self.root.after(25, call_without_args, poll)
                 return
             self._active_future = None
             self._set_busy(False)
@@ -500,7 +574,7 @@ class Img2PrinterApp:
             except Exception as exc:  # noqa: BLE001 - keep the Tk event loop alive.
                 self._show_error(exc)
 
-        self.root.after(25, poll)
+        self.root.after(25, call_without_args, poll)
 
     @staticmethod
     def _positive_int(value: str, label: str) -> int:
@@ -570,9 +644,46 @@ class Img2PrinterApp:
         self.preview_original()
 
     def browse_output_dir(self) -> None:
-        directory = filedialog.askdirectory(title="选择输出目录", initialdir=self.output_dir.get())
+        directory = filedialog.askdirectory(
+            parent=self.root, title="选择输出目录",
+            initialdir=self.output_dir.get().strip() or str(Path.cwd()), mustexist=True,
+        )
         if directory:
             self.output_dir.set(directory)
+            self._remember_output_directory()
+
+    def _output_directory_changed(self, _name: str, _index: str, _operation: str) -> None:
+        if self._settings_timer is not None:
+            self.root.after_cancel(self._settings_timer)
+        self._settings_timer = self.root.after(300, call_without_args, self._remember_output_directory)
+
+    def _remember_output_directory(self) -> None:
+        if self._settings_timer is not None:
+            self.root.after_cancel(self._settings_timer)
+            self._settings_timer = None
+        directory = self.output_dir.get().strip()
+        if not directory or directory == self._last_output_dir:
+            return
+        if self._settings_poll_timer is not None:
+            self.root.after_cancel(self._settings_poll_timer)
+            self._settings_poll_timer = None
+        self._last_output_dir = directory
+        future = self._settings_executor.submit(save_output_directory, self._settings_path, directory)
+        self._settings_future = future
+
+        def poll() -> None:
+            self._settings_poll_timer = None
+            if self._closed or self._settings_future is not future:
+                return
+            if not future.done():
+                self._settings_poll_timer = self.root.after(50, call_without_args, poll)
+                return
+            error = future.result()
+            if error is not None:
+                self._last_output_dir = ""
+                self.status.set(f"输出目录可继续使用，但未能保存设置：{error}")
+
+        self._settings_poll_timer = self.root.after(50, call_without_args, poll)
 
     def _threshold_changed(self, _value: str = "") -> None:
         self.threshold_value.config(text=str(round(self.threshold.get())))
@@ -686,6 +797,7 @@ class Img2PrinterApp:
         self._preview_result = result
         self._preview_nearest = force_nearest or (result is not None and result.mode != "original")
         self._preview_is_original = original
+        self._preview_render_key = None
         self.preview_canvas.xview_moveto(0)
         self.preview_canvas.yview_moveto(0)
         self._refresh_preview()
@@ -738,14 +850,22 @@ class Img2PrinterApp:
         self._update_preview_scrollbars()
         if self._preview_image is None:
             return
-        image = self._preview_image.copy()
         result = self._preview_result
+        actual_pixels = self.actual_pixels.get()
+        available = (max(1, self.preview_canvas.winfo_width()),
+                     max(1, self.preview_canvas.winfo_height()))
+        render_key = (
+            id(self._preview_image), actual_pixels, None if actual_pixels else available,
+            self._preview_nearest, self.show_grid.get(),
+            (result.width, result.height, result.char_width, result.char_height) if result else None,
+        )
+        if render_key == self._preview_render_key:
+            return
+        image = self._preview_image.copy()
         preview_resampling = (
             Image.Resampling.BOX if self._preview_nearest else Image.Resampling.LANCZOS
         )
-        if not self.actual_pixels.get():
-            available = (max(1, self.preview_canvas.winfo_width()),
-                         max(1, self.preview_canvas.winfo_height()))
+        if not actual_pixels:
             image.thumbnail(available, preview_resampling)
         scale = image.width / self._preview_image.width
         self.preview_scale_info.config(
@@ -766,6 +886,7 @@ class Img2PrinterApp:
         self.preview_canvas.delete("all")
         self.preview_canvas.create_image(0, 0, anchor="nw", image=str(self.preview_photo))
         self.preview_canvas.configure(scrollregion=(0, 0, image.width, image.height))
+        self._preview_render_key = render_key
 
     def preview_print_binary(self) -> None:
         try:
@@ -807,6 +928,8 @@ class Img2PrinterApp:
             image_path = self._image_file()
             config = self._config()
             options = self._binary_options()
+            chunk_height = self._integer(self.print_chunk_height.get(), "每包高度")
+            validate_print_chunk_height(chunk_height)
             font_name = self.font_name.get()
             output_dir = self.output_dir.get()
         except (KeyError, ValueError, tk.TclError) as exc:
@@ -819,6 +942,7 @@ class Img2PrinterApp:
                 result,
                 font_name,
                 output_dir,
+                chunk_height=chunk_height,
                 **options,
             )
             binary = binary_pixels_for_print(result, **options)
@@ -831,7 +955,7 @@ class Img2PrinterApp:
             self._display_image(image, force_nearest=True)
             self.summary.config(text=(
                 f"打印文件：{result.width} × {result.height} 像素   "
-                f"每个数据行 {(result.width + 7) // 8} 个十六进制字节"
+                f"每包最多 {chunk_height} 行，共 {(result.height + chunk_height - 1) // chunk_height} 包"
             ))
             self.status.set(f"已生成 {text_path.name} 和 {binary_path.name}")
             messagebox.showinfo(

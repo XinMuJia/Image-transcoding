@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from itertools import pairwise
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from PIL import Image
@@ -161,7 +162,10 @@ class ConversionTests(unittest.TestCase):
             result = convert_image(self.image_path, ConversionConfig(
                 mode="original", resize_width=None, resize_height=None,
             ))
-            original = result.luminance.copy()
+            luminance = result.luminance
+            if luminance is None:
+                self.fail("Conversion must retain source luminance")
+            original = luminance.copy()
             for auto in (False, True):
                 for boost in (-12, 0, 12):
                     with self.subTest(gray=gray, auto=auto, boost=boost):
@@ -290,7 +294,7 @@ class ConversionTests(unittest.TestCase):
                     self.assertEqual(len(exported.data), 43 * 7)
                     rows = np.frombuffer(exported.data, dtype=np.uint8).reshape(7, 43)
                     decoded = np.unpackbits(rows, axis=1, bitorder="big")
-                    np.testing.assert_array_equal(decoded[:, :341], (pixels == 0).astype(np.uint8))
+                    np.testing.assert_array_equal(decoded[:, :341], np.equal(pixels, 0).astype(np.uint8))
                     np.testing.assert_array_equal(decoded[:, 341:], np.zeros((7, 3), dtype=np.uint8))
                     h_path, c_path = write_c_files(result, "odd_width", self.temp_dir.name, binarize=True)
                     header = h_path.read_text(encoding="ascii")
@@ -329,7 +333,7 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(len(command), 4 + 48 * 7)
         self.assertEqual(command[4:], binarized_result_for_export(result).data)
         decoded = np.unpackbits(np.frombuffer(command[4:], dtype=np.uint8)).reshape(7, 384)
-        np.testing.assert_array_equal(decoded, (pixels == 0).astype(np.uint8))
+        np.testing.assert_array_equal(decoded, np.equal(pixels, 0).astype(np.uint8))
 
     def test_preserve_aspect_uses_resize_box(self):
         Image.new("L", (100, 50), 255).save(self.image_path)
@@ -564,6 +568,114 @@ class COutputTests(unittest.TestCase):
 
 
 class PrintDataTests(unittest.TestCase):
+    def test_print_file_names_do_not_require_c_identifiers(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "source.png"
+            Image.new("L", (8, 1), 0).save(source)
+            result = convert_image(source, ConversionConfig(resize_width=None, resize_height=None))
+            for name in ("123", "my-font", "打印 数据.01"):
+                with self.subTest(name=name):
+                    text_path, binary_path = write_print_data_files(result, name, temp_dir)
+                    self.assertEqual(text_path.name, f"{name}.txt")
+                    self.assertEqual(binary_path.name, f"{name}.bin")
+                    self.assertEqual(binary_path.read_bytes(), b"\x12\x2a\x01\x01\xff")
+                    self.assertEqual(bytes.fromhex(text_path.read_text(encoding="ascii")), binary_path.read_bytes())
+                    self.assertEqual(write_print_data_text(result, name, temp_dir), text_path)
+                    with self.assertRaisesRegex(ValueError, "valid C identifier"):
+                        write_c_files(result, name, temp_dir)
+                    self.assertFalse(text_path.with_suffix(".h").exists())
+                    self.assertFalse(text_path.with_suffix(".c").exists())
+
+    def test_invalid_print_file_names_are_rejected_before_creating_output(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "source.png"
+            Image.new("L", (8, 1), 0).save(source)
+            result = convert_image(source, ConversionConfig(resize_width=None, resize_height=None))
+            output_dir = Path(temp_dir) / "output"
+            for name in ("", " ", "../other", r"folder\other", "bad:name", "bad?name", "bad\x00name",
+                         "trailing.", "CON", "nul.data", "LPT1", "COM¹"):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "文件名称"):
+                    write_print_data_files(result, name, output_dir)
+                self.assertFalse(output_dir.exists())
+
+    def test_custom_chunk_height_preserves_full_image_dither_and_txt_bin_equivalence(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "custom.png"
+            cases = (
+                (9, 99, 100), (9, 100, 100), (9, 101, 100),
+                (9, 400, 100), (9, 401, 100), (9, 3, 1),
+                (341, 400, 100), (384, 400, 100), (9, 511, 255),
+            )
+            for width, height, chunk_height in cases:
+                with self.subTest(width=width, height=height, chunk_height=chunk_height):
+                    pixels = np.random.default_rng(height).integers(
+                        0, 256, size=(height, width), dtype=np.uint8,
+                    )
+                    Image.fromarray(pixels).save(source)
+                    result = convert_image(source, ConversionConfig(
+                        mode="original", resize_width=None, resize_height=None,
+                    ))
+                    options = {"dither": "floyd", "black_boost": 12}
+                    expected = binarized_result_for_export(result, **options).data
+                    txt_path, bin_path = write_print_data_files(
+                        result, "custom", temp_dir, chunk_height=chunk_height, **options,
+                    )
+                    command = bin_path.read_bytes()
+                    text = txt_path.read_text(encoding="ascii")
+                    self.assertEqual(bytes.fromhex(text), command)
+                    self.assertEqual(format_dc2_star_text(
+                        result, chunk_height=chunk_height, **options,
+                    ), text)
+                    row_bytes = (width + 7) // 8
+                    offset = line = 0
+                    raster = bytearray()
+                    heights = []
+                    lines = text.splitlines()
+                    while offset < len(command):
+                        header = command[offset:offset + 4]
+                        self.assertEqual(header[:2], b"\x12\x2a")
+                        rows, stride = header[2:]
+                        self.assertEqual(stride, row_bytes)
+                        self.assertEqual(bytes.fromhex(lines[line]), header)
+                        self.assertTrue(all(
+                            len(value.split()) == stride for value in lines[line + 1:line + rows + 1]
+                        ))
+                        end = offset + 4 + rows * stride
+                        raster.extend(command[offset + 4:end])
+                        heights.append(rows)
+                        offset = end
+                        line += rows + 1
+                    full, remainder = divmod(height, chunk_height)
+                    self.assertEqual(heights, [chunk_height] * full + ([remainder] if remainder else []))
+                    self.assertEqual(bytes(raster), expected)
+                    self.assertEqual(line, len(lines))
+                    self.assertEqual(len(command), height * row_bytes + 4 * len(heights))
+                    if chunk_height == 255:
+                        self.assertEqual(build_dc2_star_data(result, **options), command)
+                    wrapper_path = write_print_data_text(
+                        result, "wrapper", temp_dir, chunk_height=chunk_height, **options,
+                    )
+                    self.assertEqual(wrapper_path.read_text(encoding="ascii"), text)
+                    self.assertEqual(wrapper_path.with_suffix(".bin").read_bytes(), command)
+
+    def test_invalid_chunk_height_rejects_before_overwriting_print_files(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "source.png"
+            Image.new("L", (8, 3), 0).save(source)
+            result = convert_image(source, ConversionConfig(resize_width=None, resize_height=None))
+            text_path = Path(temp_dir) / "keep.txt"
+            binary_path = Path(temp_dir) / "keep.bin"
+            text_path.write_text("keep text", encoding="ascii")
+            binary_path.write_bytes(b"keep binary")
+            invalid_heights: tuple[Any, ...] = (0, -1, 256, 100.5, True)
+            for chunk_height in invalid_heights:
+                with self.subTest(chunk_height=chunk_height), self.assertRaisesRegex(
+                    ValueError, "每包高度必须为1~255像素的整数",
+                ):
+                    write_print_data_files(result, "keep", temp_dir, chunk_height=chunk_height)
+                self.assertEqual(text_path.read_text(encoding="ascii"), "keep text")
+                self.assertEqual(binary_path.read_bytes(), b"keep binary")
+
     def test_line_art_preview_and_all_exports_share_cleanup_and_auto_rules(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             source = Path(temp_dir) / "line.png"
@@ -928,6 +1040,8 @@ class PrintDataTests(unittest.TestCase):
                 ),
             )
             before = binary_pixels_for_print(result, threshold=128, dither="floyd")
+            self.assertGreater(int(before.sum()), 0)
+            self.assertLess(int(before.sum()), before.size)
             result.pixels.fill(0)
             after = binary_pixels_for_print(result, threshold=128, dither="floyd")
             np.testing.assert_array_equal(after, before)

@@ -1,5 +1,7 @@
-# -*- mode: python ; coding: utf-8 -*-
+# -*- mode: python -*-
 
+from PyInstaller.building.api import EXE, PYZ
+from PyInstaller.building.build_main import Analysis
 
 a = Analysis(
     ['test2.py'],
