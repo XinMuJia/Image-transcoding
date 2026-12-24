@@ -24,7 +24,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='图片转码工具',
+    name='图片转码工具 v1.5',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

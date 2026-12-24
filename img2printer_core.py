@@ -7,12 +7,17 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 MODES = {"original": 8, "binary": 1}
 DITHER_METHODS = {"none", "floyd", "bayer", "atkinson"}
 PRINT_MAX_ROW_BYTES = 48
 PRINT_MAX_ROWS = 255
+GRAY_LEVEL_BITS = {2: 1, 4: 2, 16: 4, 256: 8}
+GRAY_MAX_ROW_BYTES = 0xFFFF
+GRAY_MAX_ROWS = 0xFFFF
+GS_V0_MODES = (0, 1, 2, 3, 48, 49, 50, 51)
+GS_V0_MAX_FIELD = 0xFFFF
 
 
 @dataclass(frozen=True)
@@ -158,7 +163,8 @@ def _resize_photo(image: Image.Image, target: tuple[int, int]) -> Image.Image:
 
 def load_pixels(image_path: str | Path, config: ConversionConfig) -> np.ndarray:
     validate_config(config)
-    with Image.open(image_path) as source:
+    with Image.open(image_path) as opened:
+        source = ImageOps.exif_transpose(opened)
         source.load()
         is_native_gray = source.mode in ("1", "L", "I", "I;16", "F")
         if is_native_gray:
@@ -595,46 +601,130 @@ def validate_print_chunk_height(chunk_height: int) -> None:
         raise ValueError("每包高度必须为1~255像素的整数")
 
 
+def validate_grayscale_chunk_height(chunk_height: int) -> None:
+    if (not isinstance(chunk_height, int) or isinstance(chunk_height, bool)
+            or not 1 <= chunk_height <= GRAY_MAX_ROWS):
+        raise ValueError("灰阶每包高度必须为1~65535像素的整数")
+
+
+def grayscale_pixels_for_print(result: ConversionResult, gray_levels: int = 16,
+                               enhance_details: bool = False) -> np.ndarray:
+    """Return packed-level indices: 0 is black and levels - 1 is white."""
+    if (not isinstance(gray_levels, int) or isinstance(gray_levels, bool)
+            or gray_levels not in GRAY_LEVEL_BITS):
+        raise ValueError("灰阶等级必须为2、4、16或256")
+    if result.mode != "original":
+        raise ValueError("灰阶输出仅用于彩图模式")
+    luminance = result.luminance if result.luminance is not None else result.pixels
+    if enhance_details:
+        luminance = enhance_local_contrast(luminance)
+    return np.rint(luminance.astype(np.float64) * (gray_levels - 1) / 255.0).astype(np.uint8)
+
+
+def print_output_image(result: ConversionResult, threshold: int = 128, dither: str = "none",
+                       auto_threshold: bool = False, enhance_details: bool = False,
+                       black_boost: int = 0, output_type: str = "binary",
+                       gray_levels: int = 16) -> Image.Image:
+    if output_type == "grayscale":
+        pixels = grayscale_pixels_for_print(result, gray_levels, enhance_details)
+        return Image.fromarray(np.rint(pixels.astype(np.float64) * 255 / (gray_levels - 1)).astype(np.uint8))
+    if output_type != "binary":
+        raise ValueError("输出类型必须为二值或灰阶")
+    return print_preview_image(result, threshold, dither, auto_threshold, enhance_details, black_boost)
+
+
 def build_dc2_star_data(result: ConversionResult, threshold: int = 128, dither: str = "none",
                       auto_threshold: bool = False,
                       enhance_details: bool = False,
                       black_boost: int = 0,
-                      chunk_height: int = PRINT_MAX_ROWS) -> bytes:
-    """Binarize the whole image, then split into the requested DC2 * row count."""
-    validate_print_chunk_height(chunk_height)
-    if not 1 <= result.width <= PRINT_MAX_ROW_BYTES * 8:
-        raise ValueError("打印数据宽度必须为1~384像素(每行最多48字节)")
+                      chunk_height: int = PRINT_MAX_ROWS,
+                      output_type: str = "binary", gray_levels: int = 16) -> bytes:
+    """Build binary DC2 * or experimental packed-grayscale chunks."""
     if result.height < 1:
         raise ValueError("打印数据高度必须大于0")
     height = result.height
-    row_bytes = (result.width + 7) // 8
-    binary_pixels = binary_pixels_for_print(
-        result,
-        threshold,
-        dither,
-        auto_threshold,
-        enhance_details,
-        black_boost,
-    )
-    if binary_pixels.shape != (height, result.width):
+    if output_type == "binary":
+        validate_print_chunk_height(chunk_height)
+        if not 1 <= result.width <= PRINT_MAX_ROW_BYTES * 8:
+            raise ValueError("打印数据宽度必须为1~384像素(每行最多48字节)")
+        row_bytes = (result.width + 7) // 8
+        pixels = binary_pixels_for_print(
+            result, threshold, dither, auto_threshold, enhance_details, black_boost,
+        )
+        raster = np.packbits(pixels, axis=1, bitorder="big").tobytes()
+    elif output_type == "grayscale":
+        validate_grayscale_chunk_height(chunk_height)
+        pixels = grayscale_pixels_for_print(result, gray_levels, enhance_details)
+        bits = GRAY_LEVEL_BITS[gray_levels]
+        row_bytes = (result.width * bits + 7) // 8
+        if result.width < 1 or row_bytes > GRAY_MAX_ROW_BYTES:
+            max_width = GRAY_MAX_ROW_BYTES * 8 // bits
+            raise ValueError(f"{gray_levels}级灰阶宽度必须为1~{max_width}像素(每行最多65535字节)")
+        per_byte = 8 // bits
+        padded = np.pad(pixels, ((0, 0), (0, (-result.width) % per_byte)),
+                        constant_values=gray_levels - 1)
+        packed = np.zeros((height, row_bytes), dtype=np.uint8)
+        for slot in range(per_byte):
+            packed |= padded[:, slot::per_byte] << (8 - bits * (slot + 1))
+        raster = packed.tobytes()
+    else:
+        raise ValueError("输出类型必须为二值或灰阶")
+    if pixels.shape != (height, result.width):
         raise ValueError("pixel dimensions do not match the print image dimensions")
-    raster = np.packbits(binary_pixels, axis=1, bitorder="big").tobytes()
     expected_size = row_bytes * height
     if len(raster) != expected_size:
         raise ValueError("packed print data has an unexpected size")
     chunks = bytearray()
     for row in range(0, height, chunk_height):
         chunk_rows = min(chunk_height, height - row)
-        chunks.extend((0x12, 0x2A, chunk_rows, row_bytes))
+        if output_type == "grayscale":
+            chunks.extend((0x12, 0x2A, chunk_rows & 0xFF, chunk_rows >> 8,
+                           row_bytes & 0xFF, row_bytes >> 8))
+        else:
+            chunks.extend((0x12, 0x2A, chunk_rows, row_bytes))
         chunks.extend(raster[row * row_bytes:(row + chunk_rows) * row_bytes])
     return bytes(chunks)
 
+
+def validate_gs_v0_mode(mode: int) -> None:
+    if not isinstance(mode, int) or isinstance(mode, bool) or mode not in GS_V0_MODES:
+        raise ValueError("GS v 0 模式必须为0~3或48~51")
+
+
+def build_gs_v0_data(result: ConversionResult, threshold: int = 128, dither: str = "none",
+                     auto_threshold: bool = False, enhance_details: bool = False,
+                     black_boost: int = 0, mode: int = 0) -> bytes:
+    """Build one ESC/POS GS v 0 raster command for the whole image."""
+    validate_gs_v0_mode(mode)
+    if not 1 <= result.width:
+        raise ValueError("GS v 0图像宽度必须大于0")
+    if not 1 <= result.height <= GS_V0_MAX_FIELD:
+        raise ValueError("GS v 0图像高度必须为1~65535像素")
+    row_bytes = (result.width + 7) // 8
+    if row_bytes > GS_V0_MAX_FIELD:
+        raise ValueError("GS v 0每行字节数必须为1~65535")
+    pixels = binary_pixels_for_print(
+        result, threshold, dither, auto_threshold, enhance_details, black_boost,
+    )
+    if pixels.shape != (result.height, result.width):
+        raise ValueError("pixel dimensions do not match the GS v 0 image dimensions")
+    raster = np.packbits(pixels, axis=1, bitorder="big").tobytes()
+    expected_size = row_bytes * result.height
+    if len(raster) != expected_size or expected_size == 0:
+        raise ValueError("GS v 0 raster data has an unexpected size")
+    header = bytes((
+        0x1D, 0x76, 0x30, mode,
+        row_bytes & 0xFF, row_bytes >> 8,
+        result.height & 0xFF, result.height >> 8,
+    ))
+    return header + raster
 
 def format_dc2_star_text(result: ConversionResult, threshold: int = 128, dither: str = "none",
                        auto_threshold: bool = False,
                        enhance_details: bool = False,
                        black_boost: int = 0,
-                       chunk_height: int = PRINT_MAX_ROWS) -> str:
+                       chunk_height: int = PRINT_MAX_ROWS,
+                       output_type: str = "binary", gray_levels: int = 16) -> str:
     """Format each chunk header followed by its raster rows."""
     data = build_dc2_star_data(
         result,
@@ -644,37 +734,64 @@ def format_dc2_star_text(result: ConversionResult, threshold: int = 128, dither:
         enhance_details=enhance_details,
         black_boost=black_boost,
         chunk_height=chunk_height,
+        output_type=output_type,
+        gray_levels=gray_levels,
     )
-    return _format_dc2_star_bytes(data)
+    return _format_dc2_star_bytes(data, grayscale=output_type == "grayscale")
 
 
-def _format_dc2_star_bytes(data: bytes) -> str:
+def _format_dc2_star_bytes(data: bytes, grayscale: bool = False) -> str:
     lines = []
     offset = 0
     while offset < len(data):
-        header = data[offset:offset + 4]
-        if len(header) != 4 or header[:2] != b"\x12\x2a":
+        header_size = 6 if grayscale else 4
+        header = data[offset:offset + header_size]
+        if len(header) != header_size or header[:2] != b"\x12\x2a":
             raise ValueError("invalid DC2 * header")
-        rows, row_bytes = header[2:]
-        if not 1 <= rows <= PRINT_MAX_ROWS or not 1 <= row_bytes <= PRINT_MAX_ROW_BYTES:
+        if grayscale:
+            rows = int.from_bytes(header[2:4], "little")
+            row_bytes = int.from_bytes(header[4:6], "little")
+            max_rows = GRAY_MAX_ROWS
+        else:
+            rows, row_bytes = header[2:]
+            max_rows = PRINT_MAX_ROWS
+        max_row_bytes = GRAY_MAX_ROW_BYTES if grayscale else PRINT_MAX_ROW_BYTES
+        if not 1 <= rows <= max_rows or not 1 <= row_bytes <= max_row_bytes:
             raise ValueError("invalid DC2 * dimensions")
-        end = offset + 4 + rows * row_bytes
+        end = offset + header_size + rows * row_bytes
         if end > len(data):
             raise ValueError("truncated DC2 * raster data")
         lines.append(" ".join(f"{byte:02X}" for byte in header))
-        for row_offset in range(offset + 4, end, row_bytes):
+        for row_offset in range(offset + header_size, end, row_bytes):
             row = data[row_offset:row_offset + row_bytes]
             lines.append(" ".join(f"{byte:02X}" for byte in row))
         offset = end
     return "\n".join(lines) + "\n"
 
 
+def _format_gs_v0_bytes(data: bytes) -> str:
+    if len(data) < 8 or data[:3] != b"\x1d\x76\x30":
+        raise ValueError("invalid GS v 0 header")
+    validate_gs_v0_mode(data[3])
+    row_bytes = int.from_bytes(data[4:6], "little")
+    rows = int.from_bytes(data[6:8], "little")
+    if not 1 <= row_bytes <= GS_V0_MAX_FIELD or not 1 <= rows <= GS_V0_MAX_FIELD:
+        raise ValueError("invalid GS v 0 dimensions")
+    if len(data) != 8 + row_bytes * rows:
+        raise ValueError("invalid GS v 0 raster data length")
+    lines = [" ".join(f"{byte:02X}" for byte in data[:8])]
+    for offset in range(8, len(data), row_bytes):
+        lines.append(" ".join(f"{byte:02X}" for byte in data[offset:offset + row_bytes]))
+    return "\n".join(lines) + "\n"
+
 def write_print_data_text(result: ConversionResult, font_name: str,
                           output_dir: str | Path, threshold: int = 128,
                           dither: str = "none", auto_threshold: bool = False,
                           enhance_details: bool = False,
                           black_boost: int = 0,
-                          chunk_height: int = PRINT_MAX_ROWS) -> Path:
+                          chunk_height: int = PRINT_MAX_ROWS,
+                          output_type: str = "binary", gray_levels: int = 16,
+                          protocol: str = "dc2_star", gs_v0_mode: int = 0) -> Path:
     text_path, _ = write_print_data_files(
         result,
         font_name,
@@ -685,6 +802,10 @@ def write_print_data_text(result: ConversionResult, font_name: str,
         enhance_details=enhance_details,
         black_boost=black_boost,
         chunk_height=chunk_height,
+        output_type=output_type,
+        gray_levels=gray_levels,
+        protocol=protocol,
+        gs_v0_mode=gs_v0_mode,
     )
     return text_path
 
@@ -694,7 +815,9 @@ def write_print_data_files(result: ConversionResult, font_name: str,
                            dither: str = "none", auto_threshold: bool = False,
                            enhance_details: bool = False,
                            black_boost: int = 0,
-                           chunk_height: int = PRINT_MAX_ROWS) -> tuple[Path, Path]:
+                           chunk_height: int = PRINT_MAX_ROWS,
+                           output_type: str = "binary", gray_levels: int = 16,
+                           protocol: str = "dc2_star", gs_v0_mode: int = 0) -> tuple[Path, Path]:
     """Write matching readable TXT and raw BIN print-command files."""
     font_name = validate_print_file_name(font_name)
     output_text = str(output_dir).strip()
@@ -702,25 +825,39 @@ def write_print_data_files(result: ConversionResult, font_name: str,
         raise ValueError("output directory is required")
     output_path = Path(output_text).expanduser()
     output_path.mkdir(parents=True, exist_ok=True)
-    data = build_dc2_star_data(
-        result,
-        threshold=threshold,
-        dither=dither,
-        auto_threshold=auto_threshold,
-        enhance_details=enhance_details,
-        black_boost=black_boost,
-        chunk_height=chunk_height,
-    )
+    if protocol == "dc2_star":
+        data = build_dc2_star_data(
+            result,
+            threshold=threshold,
+            dither=dither,
+            auto_threshold=auto_threshold,
+            enhance_details=enhance_details,
+            black_boost=black_boost,
+            chunk_height=chunk_height,
+            output_type=output_type,
+            gray_levels=gray_levels,
+        )
+        text_data = _format_dc2_star_bytes(data, grayscale=output_type == "grayscale")
+    elif protocol == "gs_v0":
+        if output_type != "binary":
+            raise ValueError("GS v 0仅支持二值光栅输出")
+        data = build_gs_v0_data(
+            result,
+            threshold=threshold,
+            dither=dither,
+            auto_threshold=auto_threshold,
+            enhance_details=enhance_details,
+            black_boost=black_boost,
+            mode=gs_v0_mode,
+        )
+        text_data = _format_gs_v0_bytes(data)
+    else:
+        raise ValueError("打印协议必须为dc2_star或gs_v0")
     text_path = output_path / f"{font_name}.txt"
     binary_path = output_path / f"{font_name}.bin"
-    text_path.write_text(
-        _format_dc2_star_bytes(data),
-        encoding="ascii",
-        newline="\n",
-    )
+    text_path.write_text(text_data, encoding="ascii", newline="\n")
     binary_path.write_bytes(data)
     return text_path, binary_path
-
 
 def validate_print_file_name(name: str) -> str:
     """Validate a Windows file stem without imposing C identifier rules."""

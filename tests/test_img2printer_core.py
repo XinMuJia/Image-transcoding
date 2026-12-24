@@ -14,11 +14,14 @@ from img2printer_core import (
     binarized_result_for_export,
     binary_pixels_for_print,
     build_dc2_star_data,
+    build_gs_v0_data,
     calculate_otsu_threshold,
     convert_image,
     enhance_local_contrast,
     format_dc2_star_text,
+    grayscale_pixels_for_print,
     pack_pixels,
+    print_output_image,
     print_preview_image,
     quantize_pixels,
     write_c_files,
@@ -51,6 +54,48 @@ class PackingTests(unittest.TestCase):
                          bytes([0, 255, 255, 255]))
 
 
+class GsV0Tests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.image_path = Path(self.temp_dir.name) / "source.png"
+
+    def test_normal_mode_header_and_txt_bin_match(self):
+        Image.new("L", (384, 200), 0).save(self.image_path)
+        result = convert_image(self.image_path, ConversionConfig(
+            mode="original", resize_width=None, resize_height=None,
+        ))
+        expected_header = bytes.fromhex("1D 76 30 00 30 00 C8 00")
+        data = build_gs_v0_data(result)
+        self.assertEqual(data[:8], expected_header)
+        self.assertEqual(len(data), 8 + 48 * 200)
+        self.assertEqual(data[8:], b"\xff" * (48 * 200))
+
+        text_path, binary_path = write_print_data_files(
+            result, "gs_v0", self.temp_dir.name, protocol="gs_v0",
+        )
+        self.assertEqual(binary_path.read_bytes(), data)
+        text = text_path.read_text(encoding="ascii")
+        self.assertEqual(text.splitlines()[0], "1D 76 30 00 30 00 C8 00")
+        self.assertEqual(bytes.fromhex(text), data)
+
+    def test_sixteen_bit_height_and_mode_aliases(self):
+        Image.new("L", (9, 258), 0).save(self.image_path)
+        result = convert_image(self.image_path, ConversionConfig(
+            mode="original", resize_width=None, resize_height=None,
+        ))
+        expected_header = bytes.fromhex("1D 76 30 33 02 00 02 01")
+        data = build_gs_v0_data(result, mode=51)
+        self.assertEqual(data[:8], expected_header)
+        self.assertEqual(data[8:], bytes((0xFF, 0x80)) * 258)
+        for mode in (0, 1, 2, 3, 48, 49, 50, 51):
+            with self.subTest(mode=mode):
+                self.assertEqual(build_gs_v0_data(result, mode=mode)[3], mode)
+        for mode in (-1, 4, 47, 52, True):
+            with self.subTest(invalid_mode=mode), self.assertRaises(ValueError):
+                build_gs_v0_data(result, mode=mode)
+
+
 class ConversionTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -79,6 +124,23 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual((result.char_width, result.char_height), (3, 2))
         self.assertEqual(result.bits_per_pixel, 8)
         self.assertEqual(result.data, bytes([0, 64, 255, 255, 128, 1]))
+
+    def test_exif_orientation_is_applied_before_binarization(self):
+        pixels = np.full((24, 40), 255, dtype=np.uint8)
+        pixels[2:8, 2:14] = 0
+        exif = Image.Exif()
+        exif[274] = 6  # Rotate 90 degrees clockwise for display.
+        image_path = Path(self.temp_dir.name) / "oriented.jpg"
+        Image.fromarray(pixels).save(image_path, quality=100, exif=exif)
+
+        result = convert_image(image_path, ConversionConfig(
+            mode="binary", char_width=24, char_height=1,
+            resize_width=None, resize_height=None,
+        ))
+
+        self.assertEqual((result.width, result.height), (24, 40))
+        self.assertEqual(int(result.pixels[5, 18]), 1)
+        self.assertEqual(int(result.pixels[30, 3]), 0)
 
     def test_original_enlargement_interpolates_gray_levels(self):
         pixels = np.array([[0, 96], [160, 255]], dtype=np.uint8)
@@ -568,6 +630,202 @@ class COutputTests(unittest.TestCase):
 
 
 class PrintDataTests(unittest.TestCase):
+    def test_gray_levels_pack_left_to_right_and_pad_each_row_white(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "source.png"
+            pixels = np.array([[0, 85, 170, 255, 0], [255, 170, 85, 0, 255]], dtype=np.uint8)
+            Image.fromarray(pixels).save(source)
+            result = convert_image(source, ConversionConfig(
+                mode="original", resize_width=None, resize_height=None,
+            ))
+            for levels, expected in (
+                (2, bytes.fromhex("37 CF")),
+                (4, bytes.fromhex("1B 3F E4 FF")),
+                (16, bytes.fromhex("05 AF 0F FA 50 FF")),
+                (256, pixels.tobytes()),
+            ):
+                with self.subTest(levels=levels):
+                    command = build_dc2_star_data(result, output_type="grayscale", gray_levels=levels)
+                    row_bytes = len(expected) // 2
+                    self.assertEqual(command[:6], bytes((0x12, 0x2a, 2, 0, row_bytes, 0)))
+                    self.assertEqual(command[6:], expected)
+                    expected_image = np.rint(
+                        pixels.astype(np.float64) * (levels - 1) / 255.0,
+                    ) * 255.0 / (levels - 1)
+                    np.testing.assert_array_equal(
+                        np.asarray(print_output_image(result, output_type="grayscale", gray_levels=levels)),
+                        expected_image.astype(np.uint8),
+                    )
+
+    def test_gray_wider_rows_chunks_and_txt_bin_are_equivalent(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "source.png"
+            for levels, bits, width in ((4, 2, 384), (16, 4, 384), (256, 8, 384),
+                                        (4, 2, 1020), (16, 4, 510), (256, 8, 255)):
+                with self.subTest(levels=levels, width=width):
+                    height = 401
+                    pixels = np.random.default_rng(levels).integers(0, 256, (height, width), dtype=np.uint8)
+                    Image.fromarray(pixels).save(source)
+                    result = convert_image(source, ConversionConfig(
+                        mode="original", resize_width=None, resize_height=None,
+                    ))
+                    options = {"output_type": "grayscale", "gray_levels": levels, "chunk_height": 100}
+                    text_path, bin_path = write_print_data_files(result, "gray", temp_dir, **options)
+                    command = bin_path.read_bytes()
+                    text = text_path.read_text(encoding="ascii")
+                    self.assertEqual(bytes.fromhex(text), command)
+                    self.assertEqual(format_dc2_star_text(result, **options), text)
+                    self.assertEqual(write_print_data_text(result, "gray", temp_dir, **options), text_path)
+                    stride = (width * bits + 7) // 8
+                    self.assertGreater(stride, 48)
+                    offset = 0
+                    payload = bytearray()
+                    for rows in (100, 100, 100, 100, 1):
+                        expected_header = bytes((0x12, 0x2a, rows & 0xFF, rows >> 8,
+                                                 stride & 0xFF, stride >> 8))
+                        self.assertEqual(command[offset:offset + 6], expected_header)
+                        payload.extend(command[offset + 6:offset + 6 + rows * stride])
+                        offset += 6 + rows * stride
+                    self.assertEqual(offset, len(command))
+                    self.assertEqual(len(command), height * stride + 6 * 5)
+                    raw = np.frombuffer(payload, dtype=np.uint8).reshape(height, stride)
+                    decoded = np.empty((height, stride * 8 // bits), dtype=np.uint8)
+                    for slot in range(8 // bits):
+                        decoded[:, slot::8 // bits] = (raw >> (8 - bits * (slot + 1))) & (levels - 1)
+                    expected = np.rint(pixels.astype(np.float64) * (levels - 1) / 255).astype(np.uint8)
+                    np.testing.assert_array_equal(decoded[:, :width], expected)
+                    self.assertEqual([len(line.split()) for line in text.splitlines()].count(6), 5)
+
+    def test_gray_two_byte_dimensions_and_tail_chunks_are_little_endian(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "source.png"
+            for width, height, chunk_height, expected_heights in (
+                (384, 601, 300, (300, 300, 1)),
+                (1, 65536, 65535, (65535, 1)),
+            ):
+                with self.subTest(width=width, height=height):
+                    pixels = np.random.default_rng(height).integers(0, 256, (height, width), dtype=np.uint8)
+                    Image.fromarray(pixels).save(source)
+                    result = convert_image(source, ConversionConfig(
+                        mode="original", resize_width=None, resize_height=None,
+                    ))
+                    options = {"output_type": "grayscale", "gray_levels": 256, "chunk_height": chunk_height}
+                    text_path, bin_path = write_print_data_files(result, "wide", temp_dir, **options)
+                    command = bin_path.read_bytes()
+                    text = text_path.read_text(encoding="ascii")
+                    self.assertEqual(bytes.fromhex(text), command)
+                    self.assertEqual(format_dc2_star_text(result, **options), text)
+                    offset = start_row = 0
+                    lines = iter(text.splitlines())
+                    for rows in expected_heights:
+                        header = b"\x12\x2a" + rows.to_bytes(2, "little") + width.to_bytes(2, "little")
+                        self.assertEqual(command[offset:offset + 6], header)
+                        self.assertEqual(bytes.fromhex(next(lines)), header)
+                        end = offset + 6 + rows * width
+                        self.assertEqual(command[offset + 6:end], pixels[start_row:start_row + rows].tobytes())
+                        for row in pixels[start_row:start_row + rows]:
+                            self.assertEqual(bytes.fromhex(next(lines)), row.tobytes())
+                        offset = end
+                        start_row += rows
+                    self.assertEqual(offset, len(command))
+                    self.assertEqual(list(lines), [])
+
+    def test_gray_row_byte_limit_uses_full_unsigned_two_byte_range(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "source.png"
+            for levels, bits in ((2, 1), (4, 2), (16, 4), (256, 8)):
+                width = 65535 * 8 // bits
+                with self.subTest(levels=levels):
+                    Image.new("L", (width, 1), 255).save(source)
+                    result = convert_image(source, ConversionConfig(
+                        mode="original", resize_width=None, resize_height=None,
+                    ))
+                    options = {"output_type": "grayscale", "gray_levels": levels}
+                    command = build_dc2_star_data(result, **options)
+                    self.assertEqual(command, bytes.fromhex("12 2A 01 00 FF FF") + b"\xff" * 65535)
+                    self.assertEqual(bytes.fromhex(format_dc2_star_text(result, **options)), command)
+                    Image.new("L", (width + 1, 1), 255).save(source)
+                    result = convert_image(source, ConversionConfig(
+                        mode="original", resize_width=None, resize_height=None,
+                    ))
+                    with self.assertRaisesRegex(ValueError, "每行最多65535字节"):
+                        build_dc2_star_data(result, **options)
+
+    def test_gray_invalid_chunk_heights_preserve_existing_files(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "source.png"
+            Image.new("L", (8, 1), 0).save(source)
+            result = convert_image(source, ConversionConfig(mode="original"))
+            text_path = Path(temp_dir) / "keep.txt"
+            bin_path = Path(temp_dir) / "keep.bin"
+            text_path.write_text("keep", encoding="ascii")
+            bin_path.write_bytes(b"keep")
+            invalid_heights: tuple[Any, ...] = (0, -1, 65536, 300.5, True)
+            for height in invalid_heights:
+                with self.subTest(height=height), self.assertRaisesRegex(ValueError, "1~65535"):
+                    write_print_data_files(result, "keep", temp_dir, output_type="grayscale", chunk_height=height)
+                self.assertEqual(text_path.read_text(encoding="ascii"), "keep")
+                self.assertEqual(bin_path.read_bytes(), b"keep")
+
+    def test_gray_output_ignores_binary_options_and_uses_source_luminance(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "source.png"
+            pixels = np.tile(np.arange(256, dtype=np.uint8), (4, 1))
+            Image.fromarray(pixels).save(source)
+            result = convert_image(source, ConversionConfig(
+                mode="original", resize_width=None, resize_height=None,
+            ))
+            for levels in (4, 16, 256):
+                with self.subTest(levels=levels):
+                    options = {"output_type": "grayscale", "gray_levels": levels}
+                    expected = np.asarray(print_output_image(result, **options))
+                    for threshold, dither, auto, boost in ((0, "none", False, 0),
+                                                          (255, "floyd", True, 12)):
+                        np.testing.assert_array_equal(np.asarray(print_output_image(
+                            result, threshold=threshold, dither=dither, auto_threshold=auto,
+                            black_boost=boost, **options,
+                        )), expected)
+                    result.pixels.fill(0)
+                    np.testing.assert_array_equal(np.asarray(print_output_image(result, **options)), expected)
+                    self.assertEqual(np.unique(expected).size, levels)
+                    self.assertEqual(int(expected.min()), 0)
+                    self.assertEqual(int(expected.max()), 255)
+
+            two_level = np.asarray(print_output_image(result, output_type="grayscale", gray_levels=2))
+            binary = binary_pixels_for_print(result, dither="none")
+            np.testing.assert_array_equal(two_level, 255 - binary * 255)
+
+    def test_gray_invalid_width_levels_and_mode_preserve_files(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "source.png"
+            text_path = Path(temp_dir) / "keep.txt"
+            bin_path = Path(temp_dir) / "keep.bin"
+            text_path.write_text("keep", encoding="ascii")
+            bin_path.write_bytes(b"keep")
+            cases = ((256, 65536, "original"),
+                     (8, 8, "original"), (True, 8, "original"), (16, 8, "binary"))
+            for levels, width, mode in cases:
+                with self.subTest(levels=levels, width=width, mode=mode):
+                    Image.new("L", (width, 1), 128).save(source)
+                    result = convert_image(source, ConversionConfig(
+                        mode=mode, resize_width=None, resize_height=None,
+                    ))
+                    with self.assertRaises(ValueError):
+                        write_print_data_files(result, "keep", temp_dir, output_type="grayscale", gray_levels=levels)
+                    self.assertEqual(text_path.read_text(encoding="ascii"), "keep")
+                    self.assertEqual(bin_path.read_bytes(), b"keep")
+
+    def test_gray_enhancement_is_applied_before_quantization(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / "source.png"
+            pixels = np.full((12, 12), 220, dtype=np.uint8)
+            pixels[:, 5] = 120
+            Image.fromarray(pixels).save(source)
+            result = convert_image(source, ConversionConfig(mode="original", resize_width=None, resize_height=None))
+            expected = enhance_local_contrast(pixels)
+            np.testing.assert_array_equal(grayscale_pixels_for_print(result, 256, enhance_details=True), expected)
+            self.assertFalse(np.array_equal(expected, pixels))
+
     def test_print_file_names_do_not_require_c_identifiers(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             source = Path(temp_dir) / "source.png"
